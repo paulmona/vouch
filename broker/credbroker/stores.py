@@ -106,6 +106,11 @@ class Secrets:
             self._kept[key] = (self._clock(), value)
             return value
 
+    def known(self, agent: str, ref: str) -> bool:
+        """True while a value read for this agent and reference is still kept: it was readable moments ago."""
+        kept = self._kept.get((agent, ref))
+        return bool(kept) and self._clock() - kept[0] < TTL
+
     def forget(self) -> None:
         self._kept.clear()
 

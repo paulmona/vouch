@@ -17,7 +17,7 @@ import struct
 import sys
 import traceback
 
-from . import cdp, config
+from . import cdp, config, stores
 from .approval import ApprovalError, Decision, Prompt, VouchApprovals
 from .assisted import ASSIST_TTL, Assisted, FieldRefused, type_into
 from .config import Agent
@@ -25,7 +25,9 @@ from .events import Bus
 from .fill import FillFailed, _find, answer_for, fill
 from .match import NoMatch, choose, parse, site_matches
 from .onepw import AgentVault, Login, OnePasswordError
+from .proxy import Proxy
 from .store import Store
+from .stores import Context, Secrets
 
 log = logging.getLogger("credbroker")
 
@@ -382,8 +384,13 @@ async def run() -> None:
     server = await broker.serve(config.SOCKET_PATH)
     log.info("listening on %s for %s", config.SOCKET_PATH,
              ", ".join(sorted(a.name for a in agents.values())))
+    # API calls. Every one is refused until the broker can ask the phone about them.
+    tokens = {a.name: secrets[a.op_token_key] for a in agents.values() if a.op_token_key in secrets}
+    proxy = Proxy(agents, store, Secrets(stores.load(Context(tokens=tokens, secrets=secrets))))
+    api = await proxy.serve(config.API_SOCKET_PATH)
+    log.info("API calls on %s", config.API_SOCKET_PATH)
     heartbeat = asyncio.create_task(bus.heartbeat()) if bus else None
-    async with server:
+    async with server, api:
         await server.serve_forever()
     if heartbeat:
         heartbeat.cancel()

@@ -7,6 +7,7 @@ license = "Apache-2.0"
 # Copies of the repository's own, kept equal by a test, so the wheel and the sdist carry them.
 license-files = ["LICENSE", "NOTICE"]
 dependencies = [
+    "h11>=0.16",
     "mcp>=2.3",
     "onepassword-sdk>=0.4.2,<0.5",
     "paho-mqtt>=2.2.0",
