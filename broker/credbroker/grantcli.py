@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from . import config, grants
-from .grants import Grant, GrantError
+from .grants import Grant, GrantError, untrusted_file
 from .store import Store
 from .stores import Context, SecretError, Secrets, load
 
@@ -35,7 +35,9 @@ class Refused(Exception):
 
 def actor(env=os.environ) -> str:
     user = pwd.getpwuid(os.getuid()).pw_name
-    sudo = env.get("SUDO_USER")
+    # SUDO_USER is whatever the caller's environment says. It is kept as a note of who it was, never
+    # as proof, and with nothing in it that could break a line of the history or hide in one.
+    sudo = "".join(c for c in env.get("SUDO_USER", "") if c.isprintable() and not c.isspace())[:64]
     return f"{sudo} (sudo, command line)" if sudo and sudo != user else f"{user} (command line)"
 
 
@@ -52,6 +54,14 @@ def open_store(path: str | None = None) -> Store:
         raise Refused(f"cannot open {path}: {type(e).__name__}") from None
 
 
+def _broker_uid() -> int:
+    """The user the broker runs as: whoever owns its database."""
+    try:
+        return os.stat(config.DB_PATH).st_uid
+    except OSError:
+        return 0
+
+
 def default_secrets() -> Secrets:
     from .bootstrap import load_secrets
     boot = load_secrets()
@@ -64,6 +74,8 @@ async def readable(g: Grant, secrets: Secrets) -> None:
     """The ca file is there and every agent on the grant could be given its key. Reads no value into view."""
     if g.ca and not (os.path.isfile(g.ca) and os.access(g.ca, os.R_OK)):
         raise Refused(f"{g.name}: no ca file that can be read at {g.ca}")
+    if g.ca and (why := untrusted_file(g.ca, {os.geteuid(), _broker_uid()})):
+        raise Refused(f"{g.name}: the ca file {g.ca} cannot be trusted: {why}")
     for agent in g.agents:
         try:
             await secrets.check(agent, g.secret)

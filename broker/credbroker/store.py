@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .grants import Grant, Rule
+from .grants import NAME, Grant, GrantError, check
+
+log = logging.getLogger("credbroker")
 
 # Append only: each entry runs once, in order, tracked by PRAGMA user_version.
 MIGRATIONS = [
@@ -155,20 +158,39 @@ class Store:
 
     # API grants
 
-    def _grant(self, row: sqlite3.Row) -> Grant:
-        rules = self._q("SELECT name, match, longest FROM grant_rules WHERE grant_name = ? ORDER BY position", (row["name"],))
-        return Grant(name=row["name"], description=row["description"], upstream=row["upstream"], ca=row["ca"],
-                     secret=row["secret"], header=row["header"], basic=row["username"] is not None, username=row["username"],
-                     allow_plain_http=bool(row["allow_plain_http"]), agents=tuple(json.loads(row["agents"])),
-                     forward=tuple(json.loads(row["forward"])),
-                     rules=tuple(Rule(r["name"], tuple(json.loads(r["match"])), r["longest"]) for r in rules))
+    _GRANTS = ("SELECT g.*, r.name AS rule_name, r.match AS rule_match, r.longest AS rule_longest"
+               " FROM grants g LEFT JOIN grant_rules r ON r.grant_name = g.name")
+
+    def _read_grants(self, where: str = "", args: tuple = ()) -> list[Grant]:
+        """Grants with their rules, read in one statement so that a save in between cannot give one
+        grant another's rules. Each is checked again as it is read: the database is a file, and a row
+        that was edited by hand, or written by an older broker, is not trusted because it is there.
+        One that does not pass is left out, as if it had been removed, and logged."""
+        rows: dict[str, list[sqlite3.Row]] = {}
+        for r in self._q(f"{self._GRANTS} {where} ORDER BY g.name, r.position", args):
+            rows.setdefault(r["name"], []).append(r)
+        out = []
+        for name, group in rows.items():
+            g = group[0]
+            try:
+                d = {"description": g["description"], "upstream": g["upstream"], "ca": g["ca"], "secret": g["secret"],
+                     "agents": json.loads(g["agents"]), "forward": json.loads(g["forward"]) or None,
+                     "allow_plain_http": bool(g["allow_plain_http"]),
+                     "rules": [{"name": r["rule_name"], "match": json.loads(r["rule_match"]), "longest": r["rule_longest"]}
+                               for r in group if r["rule_name"] is not None]}
+                d |= {"basic": True, "username": g["username"]} if g["username"] is not None else {"header": g["header"]}
+                # No lookup here: where a plain-http name points is checked when the call is made.
+                out.append(check(name, {k: v for k, v in d.items() if v is not None}, lambda host: ["127.0.0.1"]))
+            except (GrantError, ValueError, TypeError) as e:
+                log.error("the stored grant %r is not valid and is not used: %s", name if NAME.fullmatch(str(name)) else "?", e)
+        return out
 
     def api_grants(self) -> list[Grant]:
-        return [self._grant(r) for r in self._q("SELECT * FROM grants ORDER BY name")]
+        return self._read_grants()
 
     def api_grant(self, name: str) -> Grant | None:
-        rows = self._q("SELECT * FROM grants WHERE name = ?", (name,))
-        return self._grant(rows[0]) if rows else None
+        found = self._read_grants("WHERE g.name = ?", (name,))
+        return found[0] if found else None
 
     def save_api_grant(self, g: Grant, actor: str) -> str | None:
         """Add or replace a grant that grants.check has passed. Returns 'added', 'changed', or None when nothing differs."""

@@ -5,7 +5,9 @@ the method, path, query, headers and body, and never where the call goes. The
 broker matches the call to a rule, asks for approval, reads the key, makes the
 call itself and takes the key back out of the answer.
 
-One request per connection. Nothing here logs or returns a header value or a body.
+One request per connection. The log has the agent, the API's name, the method, the
+path, the rule and the status of each call, and never a query, a header value or a
+body. What the API answered goes back to the agent with the key taken out.
 """
 from __future__ import annotations
 
@@ -414,6 +416,13 @@ def fetch(grant: Grant, addresses: list[str], method: str, target: str, headers:
     u = urlsplit(grant.upstream)
     end = clock() + UPSTREAM_TIMEOUT
     conn = watch = resp = None
+    if u.scheme not in ("http", "https"):
+        raise Refusal(502, "upstream_unreachable", "this API's address is not http or https")
+    # Looked at again at each call: the file is read at each call, and whoever could swap it would
+    # choose which server the key is sent to.
+    if u.scheme == "https" and grant.ca and (why := grants.untrusted_file(grant.ca, {os.geteuid()})):
+        log.error("%s: the ca file cannot be trusted: %s", grant.name, why)
+        raise Refusal(502, "upstream_unreachable", "this API's ca file cannot be trusted")
     try:
         # With a ca, only that file is trusted. There is no way to turn the check off.
         context = ssl.create_default_context(cafile=grant.ca) if u.scheme == "https" else None
@@ -705,7 +714,8 @@ class Proxy:
             head_only = method == "HEAD"
             headers = [(k.decode("ascii"), v.decode("latin-1")) for k, v in request.headers]
             name = next((v for k, v in headers if k == "host"), "").rsplit(":", 1)[0].lower()
-            line = f"{name[:63]} {method[:10]} {target.partition('?')[0][:200]!r}"
+            # The name goes in the log only if it could be a grant's: anything else is the caller's own text.
+            line = f"{name if grants.NAME.fullmatch(name) else '?'} {method[:10]} {target.partition('?')[0][:200]!r}"
             # The grant and the rule first: a request no rule allows does not get its body read.
             unread = any(k == "transfer-encoding" or k == "content-length" and v.strip() != "0" for k, v in headers)
             matched = self.match(agent, name, method, target, headers)
