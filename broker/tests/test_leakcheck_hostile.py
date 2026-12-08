@@ -134,7 +134,7 @@ def test_a_read_that_never_returns_ends_the_check_with_an_alert(tmp_path):
         "leakcheck.scan = lambda *a: time.sleep(600)\n"
         "leakcheck.journal = lambda: [b'']\n"
         "leakcheck.config.load = lambda: Config({}, Leakcheck(roots=('/',)), Mqtt())\n"
-        "import credbroker.secretstore as ss; ss.load_secrets = lambda: {}\n"
+        "import credbroker.bootstrap as ss; ss.load_secrets = lambda: {}\n"
         "class V:\n"
         "    def __init__(self, path): pass\n"
         "    def alert(self, *a): print('ALERT', a[2], flush=True)\n"

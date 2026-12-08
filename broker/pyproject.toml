@@ -20,6 +20,12 @@ credbroker = "credbroker.client:main"
 credbroker-mcp = "credbroker.mcp_server:main"
 credbroker-leakcheck = "credbroker.leakcheck:main"
 
+# Where API keys are read from, by the scheme of the reference. Another package adds a
+# store by registering its own name in this group.
+[project.entry-points."credbroker.secret_stores"]
+op = "credbroker.stores:OnePasswordStore"
+vault = "credbroker.stores:VaultStore"
+
 [dependency-groups]
 dev = ["pytest>=8"]
 

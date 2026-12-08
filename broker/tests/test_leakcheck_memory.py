@@ -60,7 +60,7 @@ class Vouch:
 
 agents = {i: Agent(n, i, op_token_key="OP_" + n.upper()) for i, n in enumerate(PW, 1)}
 leakcheck.config.load = lambda: Config(agents, Leakcheck(roots=(f"{tmp}/*",)), Mqtt())
-import credbroker.secretstore as ss
+import credbroker.bootstrap as ss
 ss.load_secrets = lambda: {"OP_ASSISTANT": "t", "OP_RESEARCH": "t"}
 leakcheck.AgentVault, leakcheck.VouchApprovals, leakcheck.journal = Vault, Vouch, lambda: [b""]
 with open("/proc/self/statm") as f:

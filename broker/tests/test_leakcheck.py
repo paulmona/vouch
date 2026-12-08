@@ -57,7 +57,7 @@ def setup(monkeypatch, lc, mqtt=None):
     monkeypatch.setattr(leakcheck, "AgentVault", Vault)
     monkeypatch.setattr(leakcheck.config, "load",
                         lambda: Config({1: Agent("research", 1, op_token_key="OP_RESEARCH")}, lc, mqtt or Mqtt()))
-    monkeypatch.setattr("credbroker.secretstore.load_secrets", lambda: {"OP_RESEARCH": "t"})
+    monkeypatch.setattr("credbroker.bootstrap.load_secrets", lambda: {"OP_RESEARCH": "t"})
     monkeypatch.setattr(leakcheck.events, "publish_once", lambda cfg, secrets, payload: published.append((cfg, payload)))
     ALERTS.clear()
     monkeypatch.setattr(leakcheck, "VouchApprovals", FakeVouch)

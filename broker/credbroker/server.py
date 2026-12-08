@@ -360,7 +360,7 @@ class Broker:
 
 
 async def run() -> None:
-    from .secretstore import load_secrets
+    from .bootstrap import load_secrets
 
     cfg = config.load()
     agents = cfg.agents
