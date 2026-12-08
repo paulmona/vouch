@@ -201,7 +201,7 @@ def test_the_broker_makes_the_call_with_the_key_and_the_agent_never_sends_it(env
     line, *rest = sent.split("\r\n")
     assert line == "GET /api/items?page=2&q=a%20b HTTP/1.1"
     got = {l.split(":")[0].lower(): l.partition(": ")[2] for l in rest if l}
-    assert got == {"accept": "application/json", "cookie": "a=b", "host": f"127.0.0.1:{api.port}", "x-api-key": KEY,
+    assert got == {"accept": "application/json", "host": f"127.0.0.1:{api.port}", "x-api-key": KEY,
                    "accept-encoding": "identity", "connection": "close"}
     assert "mine" not in sent and "weekly" not in sent
     assert headers["connection"] == ["close"] and "vouch-error" not in headers
@@ -273,6 +273,8 @@ def test_no_such_api_or_not_yours(tmp_path, api):
     (b"GET", "/other"), (b"POST", "/api/items/3"), (b"DELETE", "/api/items"), (b"PUT", "/api/items"), (b"TRACE", "/api/items"),
     (b"GET", "/api/../admin"), (b"GET", "/api/%2e%2e/admin"), (b"GET", "/api/x%2fy"), (b"GET", "/api/%252e%252e/x"), (b"GET", "/api//x"),
     (b"DELETE", "/api/items/3/../../admin"),
+    (b"GET", "/api/..;/..;/..;/admin/users"), (b"GET", "/api/..;x/admin"), (b"GET", "/api/items;a=b"), (b"GET", "/api/items%3b"),
+    (b"DELETE", "/api/items/7."), (b"DELETE", "/api/items/7%20"), (b"DELETE", "/api/items/7%2E"), (b"GET", "/api/items./x"),
 ])
 def test_a_call_no_rule_allows(env, api, method, path):
     refused(env.get(path, method=method), 403, "not_allowed")
@@ -322,6 +324,126 @@ def test_the_agent_cannot_ask_for_an_answer_in_pieces(tmp_path):
     api = Api(ranged)
     result = Env(tmp_path, api).get(extra=b"Range: bytes=7-19\r\nIf-Range: x\r\n")
     assert b"range" not in api.requests[0].lower() and result[0] == 200 and result[2] == b"key is " + REDACTED
+
+
+OVERRIDES = [b"X-HTTP-Method-Override: DELETE", b"X-Method-Override: DELETE", b"X-HTTP-Method: DELETE", b"X-Original-URL: /admin",
+             b"X-Rewrite-URL: /admin", b"X-Original-Host: evil.example", b"X-Host: evil.example", b"X-Real-IP: 127.0.0.1",
+             b"Client-IP: 127.0.0.1", b"True-Client-IP: 127.0.0.1", b"CF-Connecting-IP: 127.0.0.1", b"Request-Range: bytes=0-5",
+             b"Content-Range: bytes 0-5/10", b"Range: bytes=0-5", b"If-Range: x", b"Cookie: session=1", b"TE: trailers",
+             b"Trailer: X-After", b"Upgrade: websocket", b"Via: 1.1 x", b"Forwarded: for=127.0.0.1", b"Accept-Encoding: gzip, br",
+             b"X-Forwarded-Host: evil.example", b"Proxy-Authorization: Basic eA==", b"Authorization: Bearer mine", b"X-Api-Key: mine",
+             b"X-Anything-Else: 1", b"Origin: https://evil.example", b"Referer: https://evil.example/"]
+
+
+def test_only_a_short_list_of_headers_reaches_the_api(env, api):
+    kept = [b"Accept: text/plain", b"Accept-Language: en", b"Content-Type: text/plain", b"User-Agent: agent/1", b"If-Match: \"a\"",
+            b"If-None-Match: \"b\"", b"If-Modified-Since: Tue, 08 Dec 2026 10:00:00 GMT",
+            b"If-Unmodified-Since: Tue, 08 Dec 2026 10:00:00 GMT", b"Idempotency-Key: abc-123"]
+    assert env.get(extra=b"\r\n".join(OVERRIDES + kept) + b"\r\n")[0] == 200
+    sent = [(n.lower(), v) for n, _, v in (l.partition(b": ") for l in api.requests[0].split(b"\r\n\r\n")[0].split(b"\r\n")[1:])]
+    want = kept + [b"Host: 127.0.0.1:%d" % api.port, b"X-Api-Key: " + KEY.encode(), b"Accept-Encoding: identity", b"Connection: close"]
+    assert sorted(sent) == sorted((n.lower(), v) for n, _, v in (l.partition(b": ") for l in want))
+
+
+@pytest.mark.parametrize("header", OVERRIDES)
+def test_a_header_that_could_change_the_call_is_not_sent_on(env, api, header):
+    assert env.get(extra=header + b"\r\n", method=b"POST", body=b"x")[0] == 200
+    name = header.split(b":")[0].lower()
+    lines = [l.lower() for l in api.requests[0].split(b"\r\n\r\n")[0].split(b"\r\n")[1:]]
+    if name in (b"x-api-key", b"accept-encoding"):
+        assert [l for l in lines if l.startswith(name + b":")] in ([b"x-api-key: " + KEY.lower().encode()], [b"accept-encoding: identity"])
+    else:
+        assert not any(l.startswith(name + b":") for l in lines)
+
+
+@pytest.mark.parametrize("name", [b"X_Api_Key", b"x-api_key", b"X_API_KEY", b"http_authorization", b"accept_encoding",
+                                  b"transfer_encoding", b"content_length", b"host_", b"_", b"X_HTTP_Method_Override", b"Idempotency_Key"])
+def test_a_header_name_with_an_underscore_is_refused(env, api, name):
+    """Some servers read the underscore as a hyphen, and would see a second key header or a second length."""
+    refused(env.get(extra=name + b": mine\r\n"), 400, "bad_request")
+    assert api.requests == [] and env.asked == [] and env.keys.checks == 0
+
+
+def test_a_grant_can_let_more_headers_through(tmp_path, api):
+    env = Env(tmp_path, api, toml=GRANT.replace("agents =", 'forward = ["X-Request-Id", "Cookie-Consent"]\nagents ='))
+    assert env.get(extra=b"x-request-id: r1\r\nCookie-Consent: yes\r\nX-Other: no\r\nCookie: a=b\r\n")[0] == 200
+    sent = api.requests[0].lower()
+    assert b"x-request-id: r1\r\n" in sent and b"cookie-consent: yes\r\n" in sent
+    assert b"x-other" not in sent and b"cookie: " not in sent
+    # Listed under Connection, it is the agent's own hop-by-hop header after all.
+    env.get(extra=b"X-Request-Id: r2\r\nConnection: x-request-id\r\n")
+    assert b"r2" not in api.requests[1]
+
+
+def test_a_header_sent_twice_cannot_show_the_owner_one_thing_and_the_api_another(env, api):
+    refused(env.get(extra=b"Content-Type: application/json\r\ncontent-type: text/plain\r\n", method=b"POST", body=b"{}"), 400, "bad_request")
+    refused(env.get(extra=b"Vouch-Reason: tidy up\r\nVouch-Reason: delete everything\r\n"), 400, "bad_request")
+    assert api.requests == [] and env.asked == []
+    # Every Connection header counts, not only the last.
+    env.get(extra=b"Connection: accept\r\nAccept: text/plain\r\nUser-Agent: a/1\r\nConnection: close\r\nConnection: user-agent\r\n")
+    assert b"accept: text/plain" not in api.requests[0].lower() and b"user-agent" not in api.requests[0].lower()
+
+
+@pytest.mark.parametrize("sent,shown", [
+    (b"weekly   report", "weekly report"),
+    ("caf\u00e9 list".encode(), "caf\u00e9 list"),
+    ("pay \u202eeno on\u202c".encode(), "pay eno on"),                 # right-to-left override
+    ("a\u200bb\u2066c\u2069\ufeffd\u00ade".encode(), "abcde"),         # zero width, isolates, BOM, soft hyphen
+    ("line\u2028two\u0085three".encode(), "line two three"),
+    (b"tab\there", "tab here"),
+    (b"caf\xe9", "caf\u00e9"),                                           # not UTF-8: read as latin-1
+    ("\u202e\u200b".encode(), None),
+    (b"x" * 300, "x" * 200),
+])
+def test_the_reason_is_shown_without_anything_that_hides_or_reorders_text(env, api, sent, shown):
+    assert env.get(extra=b"Vouch-Reason: " + sent + b"\r\n")[0] == 200
+    assert env.asked[0].reason == shown and b"ouch" not in api.requests[0]
+
+
+def test_part_of_an_answer_is_refused(tmp_path):
+    k = KEY.encode()
+    api = Api(lambda req: ok(k[3:9], b"Content-Range: bytes 3-8/44\r\n", b"206 Partial Content"))
+    result = Env(tmp_path, api).get()
+    refused(result, 502, "response_refused")
+    assert k[3:9] not in result[2]
+
+
+def changed_while_waiting(tmp_path, api, change):
+    async def approve(call):
+        change(env)
+        return "once"
+    env = Env(tmp_path, api, approve=approve)
+    return env
+
+
+@pytest.mark.parametrize("label,toml", [
+    ("the agent taken off", GRANT.replace('["research"]', '["assistant"]')),
+    ("the rule narrowed", GRANT.replace('"GET /api/**", "HEAD /api/**"', '"GET /api/public/**"')),
+    ("the rule narrowed, another still covers the call", GRANT.replace('"GET /api/**", "HEAD /api/**"', '"HEAD /api/**"')
+     .replace('"POST /api/items"', '"GET /api/items", "POST /api/items"')),
+    ("the rule limited to once", GRANT.replace('match = ["GET /api/**", "HEAD /api/**"]', 'match = ["GET /api/**", "HEAD /api/**"]\nlongest = "once"')),
+    ("another header", GRANT.replace("X-Api-Key: {secret}", "X-Other-Key: {secret}")),
+    ("another key", GRANT.replace("test://movies", "test://other")),
+    ("another address", GRANT.replace("127.0.0.1:PORT", "127.0.0.2:PORT")),
+    ("a ca", GRANT.replace("secret =", 'ca = "/etc/credbroker/other.pem"\nsecret =')),
+    ("more headers let through", GRANT.replace("agents =", 'forward = ["X-Other"]\nagents =')),
+])
+def test_a_grant_changed_while_the_phone_was_asked_stops_the_call(tmp_path, api, label, toml):
+    env = changed_while_waiting(tmp_path, api, lambda env: env.grant(toml))
+    refused(env.get(), 403, "not_allowed")
+    assert len(env.asked) == 1 and api.requests == []
+
+
+def test_a_grant_removed_while_the_phone_was_asked_stops_the_call(tmp_path, api):
+    env = changed_while_waiting(tmp_path, api, lambda env: env.store.remove_api_grant("movies", "root"))
+    refused(env.get(), 403, "not_allowed")
+    assert len(env.asked) == 1 and api.requests == []
+
+
+def test_a_change_that_leaves_the_approved_rule_as_it_was_lets_the_call_go(tmp_path, api):
+    toml = GRANT.replace('["research"]', '["research", "assistant"]').replace('"DELETE /api/items/*"', '"DELETE /api/items/*/x"')
+    env = changed_while_waiting(tmp_path, api, lambda env: env.grant(toml + "\n"))
+    assert env.get()[0] == 200 and len(api.requests) == 1
 
 
 def test_a_query_with_a_fragment_is_refused(env, api):
