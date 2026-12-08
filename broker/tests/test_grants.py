@@ -108,6 +108,46 @@ def test_path_tricks_are_refused_not_matched(movies, path):
         find_rule(movies, "GET", path)
 
 
+def slow_fits(pattern, path):
+    """The matcher as it was: right, and exponential in the number of ** in the pattern."""
+    if not pattern:
+        return not path
+    head, rest = pattern[0], pattern[1:]
+    if head == "**":
+        return any(slow_fits(rest, path[i:]) for i in range(len(path) + 1))
+    if not path:
+        return False
+    if head == "*":
+        return path[0] != b"" and slow_fits(rest, path[1:])
+    return head.encode() == path[0] and slow_fits(rest, path[1:])
+
+
+def test_the_matcher_agrees_with_the_one_it_replaced():
+    import itertools
+    import random
+    rng = random.Random(7)
+    for pattern in itertools.chain.from_iterable(itertools.product(("a", "b", "*", "**", ""), repeat=n) for n in range(5)):
+        for _ in range(40):
+            path = tuple(rng.choice((b"a", b"b", b"c", b"")) for _ in range(rng.randrange(7)))
+            assert grants._fits(pattern, path) == slow_fits(pattern, path), (pattern, path)
+
+
+def test_the_matcher_takes_time_in_step_with_the_path_not_doubling_with_each_wildcard():
+    """Three ** and a path of 400 parts that did not match took five seconds, on the loop the whole broker runs on."""
+    import time
+    pattern = ("**", "a", "**", "a", "**", "a", "**", "a", "**", "b")
+    start = time.monotonic()
+    assert not grants._fits(pattern, (b"a",) * 2000)
+    assert grants._fits(pattern, (b"a",) * 2000 + (b"b",))
+    assert time.monotonic() - start < 2
+
+
+def test_a_path_has_a_most_parts(movies):
+    assert find_rule(movies, "GET", "/api/v3" + "/x" * 62).name == "read"
+    with pytest.raises(PathError, match="too many parts"):
+        find_rule(movies, "GET", "/api/v3" + "/x" * 63)
+
+
 def test_an_encoded_plain_character_matches_as_itself(movies):
     assert segments("/api/v3/%6dovie") == (b"api", b"v3", b"movie")
     assert find_rule(movies, "POST", "/api/v3/%6Dovie").name == "change movies"

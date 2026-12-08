@@ -6,6 +6,7 @@ import html
 import json
 import logging
 import os
+import pathlib
 import re
 import socket
 import ssl
@@ -126,26 +127,25 @@ class Env:
         for g in grants.parse(toml.replace("PORT", str(port)), resolve or grants.lookup):
             self.store.save_api_grant(g, "test")
 
-    def send(self, raw: bytes) -> tuple[int, dict, bytes]:
+    def run(self, client):
+        """`await client(connect)` with the proxy listening; `connect()` opens a connection to it."""
         async def go():
             server = await self.proxy.serve(str(self.tmp / "api.sock"), group=None)
             try:
-                r, w = await asyncio.open_unix_connection(str(self.tmp / "api.sock"))
-                w.write(raw)
-                await w.drain()
-                data = await asyncio.wait_for(r.read(-1), 20)
-                w.close()
+                return await client(lambda: asyncio.open_unix_connection(str(self.tmp / "api.sock")))
             finally:
                 server.close()
+        return asyncio.run(go())
+
+    def send(self, raw: bytes) -> tuple[int, dict, bytes]:
+        async def client(connect):
+            r, w = await connect()
+            w.write(raw)
+            await w.drain()
+            data = await asyncio.wait_for(r.read(-1), 20)
+            w.close()
             return data
-        data = asyncio.run(go())
-        head, _, body = data.partition(b"\r\n\r\n")
-        lines = head.decode("latin-1").split("\r\n")
-        headers = {}
-        for l in lines[1:]:
-            k, _, v = l.partition(":")
-            headers.setdefault(k.lower(), []).append(v.strip())
-        return (int(lines[0].split()[1]) if lines[0] else 0), headers, body
+        return answer(self.run(client))
 
     def get(self, path="/api/items", host="movies", extra=b"", method=b"GET", body=b""):
         length = b"Content-Length: %d\r\n" % len(body) if body else b""
@@ -184,6 +184,16 @@ def env(tmp_path, api):
 def sub(tmp_path, name):
     (tmp_path / str(name)).mkdir()
     return tmp_path / str(name)
+
+
+def answer(data: bytes) -> tuple[int, dict, bytes]:
+    head, _, body = data.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    headers = {}
+    for l in lines[1:]:
+        k, _, v = l.partition(":")
+        headers.setdefault(k.lower(), []).append(v.strip())
+    return (int(lines[0].split()[1]) if lines[0] else 0), headers, body
 
 
 def anywhere(status, headers, body) -> bytes:
@@ -794,6 +804,244 @@ def test_an_api_that_is_down(tmp_path):
     refused(Env(tmp_path, toml=GRANT.replace("PORT", str(dead_port()))).get(), 502, "upstream_unreachable")
 
 
+# --- time, memory and connections: what one caller can take from the rest ---
+
+def trickle(first: bytes, then: bytes = b"a", gap: float = 0.05):
+    def answer(req):
+        yield first
+        while True:
+            time.sleep(gap)
+            yield then
+    return answer
+
+
+@pytest.mark.parametrize("first,code", [
+    (b"HTTP/1.1 200 OK\r\nX-Slow: ", "response_refused"),            # the headers, a byte at a time
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n", "response_refused"),  # the body
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n", "response_refused"),
+    (b"", "upstream_unreachable"),                                    # not even a status line
+])
+def test_a_call_has_one_deadline_however_slowly_the_api_answers(tmp_path, monkeypatch, first, code):
+    """Each wait had its own limit, and a byte now and then never reached it: the call held a thread for good."""
+    monkeypatch.setattr(proxy, "UPSTREAM_TIMEOUT", 0.6)
+    env = Env(tmp_path, Api(trickle(first, b"1\r\na\r\n" if b"chunked" in first else b"a")))
+    start = time.monotonic()
+    refused(env.get(), 502, code)
+    assert 0.5 < time.monotonic() - start < 3
+
+
+def test_a_slow_tls_handshake_is_cut_off_too(tmp_path, monkeypatch):
+    monkeypatch.setattr(proxy, "UPSTREAM_TIMEOUT", 0.6)
+    api = Api(trickle(b"\x16\x03\x03", b"\x00"))  # the start of a TLS record that never completes
+    env = Env(tmp_path, api, toml=GRANT.replace("http://", "https://").replace("allow_plain_http = true\n", ""))
+    start = time.monotonic()
+    refused(env.get(), 502, "upstream_unreachable")
+    assert time.monotonic() - start < 3
+
+
+def test_an_address_that_never_answers_does_not_outlast_the_deadline(tmp_path, monkeypatch):
+    monkeypatch.setattr(proxy, "UPSTREAM_TIMEOUT", 0.5)
+    tried = []
+
+    def connecting(address, timeout):
+        tried.append(timeout)
+        time.sleep(0.3)
+        raise TimeoutError
+    monkeypatch.setattr(proxy.socket, "create_connection", connecting)
+    env = Env(tmp_path, None, lookup=lambda host: ["127.0.0.1", "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"])
+    env.grant(GRANT.replace("127.0.0.1", "movies.lan").replace("apis.movies", "apis.lan"), resolve=lambda host: ["10.0.0.1"])
+    refused(env.get(host="lan"), 502, "upstream_unreachable")
+    assert 1 <= len(tried) <= 2 and all(t <= 0.5 for t in tried)
+
+
+def test_calls_run_on_the_proxys_own_threads_and_so_does_the_search(tmp_path, api, monkeypatch):
+    seen = []
+    real = Finder.scrub
+    monkeypatch.setattr(Finder, "scrub", lambda self, data: seen.append(threading.current_thread().name) or real(self, data))
+
+    def fetching(*a):
+        seen.append(threading.current_thread().name)
+        return proxy.fetch(*a)
+    env = Env(tmp_path, api, fetch=fetching, lookup=lambda host: seen.append(threading.current_thread().name) or ["127.0.0.1"])
+    env.grant(GRANT.replace("127.0.0.1", "movies.lan").replace("apis.movies", "apis.lan"), resolve=lambda host: ["10.0.0.1"])
+    assert env.get(host="lan")[0] == 200
+    assert len(seen) >= 3 and all(name.startswith("credbroker-api") for name in seen)
+    assert proxy.Proxy._pool._max_workers == proxy.WORKERS
+
+
+def test_one_agent_cannot_take_every_thread(tmp_path, monkeypatch):
+    monkeypatch.setattr(proxy, "MAX_FETCHES", 2)
+    inside, most, lock = [0], [0], threading.Lock()
+
+    def fetching(*a):
+        with lock:
+            inside[0] += 1
+            most[0] = max(most[0], inside[0])
+        time.sleep(0.2)
+        with lock:
+            inside[0] -= 1
+        return 200, [], b"ok"
+    env = Env(tmp_path, None, fetch=fetching)
+
+    async def client(connect):
+        async def one():
+            r, w = await connect()
+            w.write(b"GET /api/items HTTP/1.1\r\nHost: movies\r\n\r\n")
+            return answer(await r.read(-1))[0]
+        return await asyncio.gather(*(one() for _ in range(6)))
+    assert env.run(client) == [200] * 6 and most[0] == 2
+
+
+def slowly(parts, gap, then=None):
+    """Sends `parts` one at a time. Returns what came back and how long the connection lasted."""
+    async def client(connect):
+        r, w = await connect()
+        start = time.monotonic()
+
+        async def write():
+            for part in parts:
+                w.write(part)
+                await asyncio.sleep(gap)
+        task = asyncio.ensure_future(write())
+        data = await asyncio.wait_for(r.read(-1), 10)
+        task.cancel()
+        return data, time.monotonic() - start
+    return client
+
+
+def test_a_request_sent_a_byte_at_a_time_does_not_keep_its_connection(env, api, monkeypatch):
+    monkeypatch.setattr(proxy, "HEAD_TIMEOUT", 0.5)
+    head = b"GET /api/items HTTP/1.1\r\nHost: movies\r\nX-Pad: " + b"a" * 500 + b"\r\n\r\n"
+    data, took = env.run(slowly([head[i:i + 1] for i in range(len(head))], 0.05))
+    assert data == b"" and 0.4 < took < 2 and env.proxy._open == {}
+
+    monkeypatch.setattr(proxy, "HEAD_TIMEOUT", 30)
+    monkeypatch.setattr(proxy, "BODY_TIMEOUT", 0.5)
+    head = b"POST /api/items HTTP/1.1\r\nHost: movies\r\nContent-Length: 500\r\n\r\n"
+    data, took = env.run(slowly([head] + [b"a"] * 500, 0.05))
+    assert data == b"" and 0.4 < took < 2 and env.proxy._open == {} and api.requests == []
+    # A request that is merely not instant is still read.
+    data, took = env.run(slowly([head] + [b"a" * 100] * 5, 0.02))
+    assert answer(data)[0] == 200
+
+
+def test_a_stranger_is_turned_away_before_anything_is_read(tmp_path, api):
+    env = Env(tmp_path, api, agents={ME + 1: Agent(name="research", uid=ME + 1)})
+
+    async def client(connect):
+        r, w = await connect()  # and sends nothing
+        return await asyncio.wait_for(r.read(-1), 2)
+    refused(answer(env.run(client)), 403, "no_grant")
+    refused(env.get(method=b"POST", body=b"x" * 100_000), 403, "no_grant")
+    assert env.proxy._open == {}
+
+
+@pytest.mark.parametrize("per_agent,overall", [(2, 10), (10, 2)])
+def test_connections_are_capped_for_one_agent_and_for_all(env, monkeypatch, per_agent, overall):
+    """1,100 idle connections used to take every file descriptor the broker had."""
+    monkeypatch.setattr(proxy, "MAX_PER_AGENT", per_agent)
+    monkeypatch.setattr(proxy, "MAX_CONNECTIONS", overall)
+
+    async def client(connect):
+        held = [await connect() for _ in range(2)]
+        for _, w in held:
+            w.write(b"GET /api/items HTTP/1.1\r\n")  # and no more
+        await asyncio.sleep(0.1)
+        r, w = await connect()
+        w.write(b"GET /api/items HTTP/1.1\r\nHost: movies\r\n\r\n")
+        over = answer(await asyncio.wait_for(r.read(-1), 2))
+        held[0][1].close()
+        await asyncio.sleep(0.1)
+        r, w = await connect()
+        w.write(b"GET /api/items HTTP/1.1\r\nHost: movies\r\n\r\n")
+        return over, answer(await asyncio.wait_for(r.read(-1), 5))
+    over, after = env.run(client)
+    refused(over, 429, "busy")
+    assert after[0] == 200
+
+
+def test_a_body_is_not_read_for_a_request_that_will_be_refused(env, api, monkeypatch):
+    async def client(connect):
+        out = []
+        for head in (b"POST /api/items HTTP/1.1\r\nHost: movies\r\nContent-Length: %d\r\n\r\n" % (proxy.MAX_BODY + 1),
+                     b"POST /other HTTP/1.1\r\nHost: movies\r\nContent-Length: 5000000\r\n\r\n",
+                     b"POST /api/items HTTP/1.1\r\nHost: nope\r\nTransfer-Encoding: chunked\r\n\r\n",
+                     b"POST /api/items HTTP/1.1\r\nHost: movies\r\nX_A: 1\r\nContent-Length: 5000000\r\nExpect: 100-continue\r\n\r\n"):
+            r, w = await connect()
+            w.write(head)  # the body never comes
+            out.append(answer(await asyncio.wait_for(r.read(-1), 3)))
+        return out
+    too_large, no_rule, no_grant, bad = env.run(client)
+    refused(too_large, 413, "request_too_large")
+    refused(no_rule, 403, "not_allowed")
+    refused(no_grant, 403, "no_grant")
+    refused(bad, 400, "bad_request")
+    assert api.requests == [] and env.proxy._open == {}
+
+
+def test_an_agent_that_never_reads_its_answer_is_dropped(tmp_path, monkeypatch):
+    monkeypatch.setattr(proxy, "WRITE_TIMEOUT", 0.3)
+    env = Env(tmp_path, Api(lambda req: ok(b"a" * 8_000_000)))
+
+    async def client(connect):
+        r, w = await connect()
+        w.write(b"GET /api/items HTTP/1.1\r\nHost: movies\r\n\r\n")
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if env.asked and not env.proxy._open:
+                return True
+        return False
+    assert env.run(client)
+
+
+def test_a_call_is_given_up_when_the_agent_hangs_up(tmp_path, api):
+    state = []
+
+    async def waiting(call):
+        state.append("asked")
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            state.append("withdrawn")
+            raise
+        return "once"
+    env = Env(tmp_path, api, approve=waiting)
+
+    async def client(connect):
+        r, w = await connect()
+        w.write(b"GET /api/items HTTP/1.1\r\nHost: movies\r\n\r\n")
+        while not state:
+            await asyncio.sleep(0.01)
+        w.close()
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            if len(state) == 2 and not env.proxy._open:
+                break
+    env.run(client)
+    assert state == ["asked", "withdrawn"] and api.requests == [] and env.proxy._open == {}
+
+
+def test_a_body_cut_into_tiny_chunks_is_not_read(env, api):
+    """Each chunk costs the same to take apart. Two megabytes one byte at a time took twelve seconds of the broker's only loop."""
+    head = b"POST /api/items HTTP/1.1\r\nHost: movies\r\nTransfer-Encoding: chunked\r\n\r\n"
+    start = time.monotonic()
+    refused(env.send(head + b"1\r\na\r\n" * 200_000 + b"0\r\n\r\n"), 400, "bad_request")
+    assert time.monotonic() - start < 3 and api.requests == []
+    assert env.send(head + (b"2000\r\n" + b"a" * 8192 + b"\r\n") * 100 + b"0\r\n\r\n")[0] == 200
+    assert env.send(head + b"1\r\na\r\n" * 500 + b"0\r\n\r\n")[0] == 200
+    assert [len(r.split(b"\r\n\r\n", 1)[1]) for r in api.requests] == [819200, 500]
+
+
+def test_the_unit_limits_what_the_broker_can_use_and_clears_its_environment():
+    unit = (pathlib.Path(__file__).parent.parent / "deploy" / "credbroker.service").read_text()
+    lines = dict(l.split("=", 1) for l in unit.splitlines() if "=" in l and not l.startswith("#"))
+    assert int(lines["LimitNOFILE"]) >= 1024 and lines["MemoryMax"] and int(lines["TasksMax"]) >= 64
+    # More descriptors than every connection the proxy will hold open, with room for the rest of the broker.
+    assert int(lines["LimitNOFILE"]) > 4 * proxy.MAX_CONNECTIONS
+    assert set(lines["UnsetEnvironment"].split()) >= {"SSLKEYLOGFILE", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTP_PROXY", "HTTPS_PROXY",
+                                                      "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"}
+
+
 # --- where the call may go ---
 
 def test_plain_http_is_checked_again_when_the_call_is_made(tmp_path, api):
@@ -879,6 +1127,18 @@ def test_a_key_that_holds_what_reads_as_an_escape():
         found = Finder(value)
         for label, encoded in list(dialects(value)) + [("plain", value.encode()), ("url", quote(value, safe="").encode())]:
             assert found.scrub(b"[" + encoded + b"]") == b"[" + REDACTED + b"]", (value, label)
+
+
+def test_backslashes_come_off_the_same_whether_read_in_one_pass_or_in_steps(monkeypatch):
+    import random
+    rng = random.Random(3)
+    whole = [proxy._Unslashed(bytes(rng.choice(b'\\\\\\/"ab') for _ in range(400))) for _ in range(50)]
+    monkeypatch.setattr(proxy._Unslashed, "STEP", 7)
+    for one in whole:
+        stepped = proxy._Unslashed(one._below)
+        assert stepped.data == one.data == proxy._SLASHED.sub(rb"\1", one._below)
+    k = json.dumps(KEY).replace("/", "\\/").encode()
+    assert Finder(KEY).scrub(b"\\\\" * 20 + k + b"\\/" * 20) == b"\\\\" * 20 + b'"' + REDACTED + b'"' + b"\\/" * 20
 
 
 def test_the_search_stays_quick_on_a_large_answer(monkeypatch):

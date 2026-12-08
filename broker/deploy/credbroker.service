@@ -18,6 +18,15 @@ ExecStart=/opt/credbroker/current/venv/bin/credbroker-server
 Restart=on-failure
 RestartSec=10
 
+# Limits, so that no caller can use the machine up. The broker also runs a browser for web
+# logins, which is where most of the tasks and the memory go.
+LimitNOFILE=4096
+MemoryMax=2G
+TasksMax=512
+# Nothing in the environment may redirect the broker's own connections, change which
+# certificates it trusts, or have TLS session keys written to a file.
+UnsetEnvironment=SSLKEYLOGFILE SSL_CERT_FILE SSL_CERT_DIR HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+
 RuntimeDirectory=credbroker
 RuntimeDirectoryMode=0755
 StateDirectory=credbroker
