@@ -208,6 +208,12 @@ class ApiClient {
           return AddSmsContactRequest.fromJson(value);
         case 'Alert':
           return Alert.fromJson(value);
+        case 'ApiCall':
+          return ApiCall.fromJson(value);
+        case 'ApiCallBodyRowsInner':
+          return ApiCallBodyRowsInner.fromJson(value);
+        case 'ApiCallRaw':
+          return ApiCallRaw.fromJson(value);
         case 'ApprovalRequest':
           return ApprovalRequest.fromJson(value);
         case 'ApprovalRequestSmsContact':
@@ -226,6 +232,12 @@ class ApiClient {
           return Device.fromJson(value);
         case 'Error':
           return Error.fromJson(value);
+        case 'GrantChange':
+          return GrantChange.fromJson(value);
+        case 'GrantSnapshot':
+          return GrantSnapshot.fromJson(value);
+        case 'GrantSnapshotRulesInner':
+          return GrantSnapshotRulesInner.fromJson(value);
         case 'ListAlerts200Response':
           return ListAlerts200Response.fromJson(value);
         case 'ListPendingRequests200Response':

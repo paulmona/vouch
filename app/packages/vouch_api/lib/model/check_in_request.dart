@@ -14,23 +14,30 @@ class CheckInRequest {
   /// Returns a new [CheckInRequest] instance.
   CheckInRequest({
     this.heartbeatId,
+    this.supports = const [],
   });
 
   /// The ID from the heartbeat push, or null for an app-open check-in.
   String? heartbeatId;
 
+  /// What this build of the app can show, from: `api_call` and `grant_change` (those request kinds, and with `api_call` the `timed` decision and state), `notice` (the `notice` push). The server never sends a phone a request kind or a push kind its app has not listed: such a request is left out of listPendingRequests and answers 404 to getRequest and decideRequest, and a notice arrives as an `alert` push.  Send the full list with every checkIn, and at pairing. A check-in without the field means the app can show none of these, so an older build keeps working. Names the server does not know are ignored.
+  List<String> supports;
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is CheckInRequest && other.heartbeatId == heartbeatId;
+      other is CheckInRequest &&
+          other.heartbeatId == heartbeatId &&
+          _deepEquality.equals(other.supports, supports);
 
   @override
   int get hashCode =>
       // ignore: unnecessary_parenthesis
-      (heartbeatId == null ? 0 : heartbeatId!.hashCode);
+      (heartbeatId == null ? 0 : heartbeatId!.hashCode) + (supports.hashCode);
 
   @override
-  String toString() => 'CheckInRequest[heartbeatId=$heartbeatId]';
+  String toString() =>
+      'CheckInRequest[heartbeatId=$heartbeatId, supports=$supports]';
 
   Map<String, dynamic> toJson() {
     final json = <String, dynamic>{};
@@ -39,6 +46,7 @@ class CheckInRequest {
     } else {
       json[r'heartbeat_id'] = null;
     }
+    json[r'supports'] = this.supports;
     return json;
   }
 
@@ -58,6 +66,11 @@ class CheckInRequest {
 
       return CheckInRequest(
         heartbeatId: mapValueOfType<String>(json, r'heartbeat_id'),
+        supports: json[r'supports'] is Iterable
+            ? (json[r'supports'] as Iterable)
+                .cast<String>()
+                .toList(growable: false)
+            : const [],
       );
     }
     return null;

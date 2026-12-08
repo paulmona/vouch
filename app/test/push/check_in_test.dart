@@ -107,7 +107,10 @@ void main() {
     final r = seen!;
     expect(r.method, 'POST');
     expect(r.url.toString(), 'http://10.0.0.20:8771/v1/devices/me/checkin');
-    expect(utf8.decode(r.bodyBytes), '{"heartbeat_id":"hb_0123456789"}');
+    expect(
+      utf8.decode(r.bodyBytes),
+      '{"heartbeat_id":"hb_0123456789","supports":[]}',
+    );
     expect(r.headers[Canonical.headerDevice], 'dev_0123456789');
     expect(k.prompts, isEmpty, reason: 'transport key: no fingerprint');
 
@@ -157,7 +160,7 @@ void main() {
       }),
     );
     expect(await service.checkIn(), isTrue);
-    expect(utf8.decode(seen!.bodyBytes), '{"heartbeat_id":null}');
+    expect(utf8.decode(seen!.bodyBytes), '{"heartbeat_id":null,"supports":[]}');
   });
 
   test(
@@ -180,7 +183,7 @@ void main() {
 
       fail = false;
       expect(await service.checkIn(), isTrue);
-      expect(bodies, ['{"heartbeat_id":"hb_2222222222"}']);
+      expect(bodies, ['{"heartbeat_id":"hb_2222222222","supports":[]}']);
       expect(prefs.getString(CheckInService.pendingKey), isNull);
     },
   );

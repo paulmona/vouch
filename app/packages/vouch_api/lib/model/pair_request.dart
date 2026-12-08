@@ -22,6 +22,7 @@ class PairRequest {
     this.pushToken,
     required this.name,
     required this.platform,
+    this.supports = const [],
   });
 
   String setupToken;
@@ -48,6 +49,9 @@ class PairRequest {
 
   Platform platform;
 
+  /// What this build of the app can show, from: `api_call` and `grant_change` (those request kinds, and with `api_call` the `timed` decision and state), `notice` (the `notice` push). The server never sends a phone a request kind or a push kind its app has not listed: such a request is left out of listPendingRequests and answers 404 to getRequest and decideRequest, and a notice arrives as an `alert` push.  Send the full list with every checkIn, and at pairing. A check-in without the field means the app can show none of these, so an older build keeps working. Names the server does not know are ignored.
+  List<String> supports;
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -61,7 +65,8 @@ class PairRequest {
               other.transportAttestationChain, transportAttestationChain) &&
           other.pushToken == pushToken &&
           other.name == name &&
-          other.platform == platform;
+          other.platform == platform &&
+          _deepEquality.equals(other.supports, supports);
 
   @override
   int get hashCode =>
@@ -74,11 +79,12 @@ class PairRequest {
       (transportAttestationChain.hashCode) +
       (pushToken == null ? 0 : pushToken!.hashCode) +
       (name.hashCode) +
-      (platform.hashCode);
+      (platform.hashCode) +
+      (supports.hashCode);
 
   @override
   String toString() =>
-      'PairRequest[setupToken=$setupToken, publicKey=$publicKey, attestationChain=$attestationChain, decisionKeyProof=$decisionKeyProof, transportPublicKey=$transportPublicKey, transportAttestationChain=$transportAttestationChain, pushToken=$pushToken, name=$name, platform=$platform]';
+      'PairRequest[setupToken=$setupToken, publicKey=$publicKey, attestationChain=$attestationChain, decisionKeyProof=$decisionKeyProof, transportPublicKey=$transportPublicKey, transportAttestationChain=$transportAttestationChain, pushToken=$pushToken, name=$name, platform=$platform, supports=$supports]';
 
   Map<String, dynamic> toJson() {
     final json = <String, dynamic>{};
@@ -95,6 +101,7 @@ class PairRequest {
     }
     json[r'name'] = this.name;
     json[r'platform'] = this.platform;
+    json[r'supports'] = this.supports;
     return json;
   }
 
@@ -160,6 +167,11 @@ class PairRequest {
         pushToken: mapValueOfType<String>(json, r'push_token'),
         name: mapValueOfType<String>(json, r'name')!,
         platform: Platform.fromJson(json[r'platform'])!,
+        supports: json[r'supports'] is Iterable
+            ? (json[r'supports'] as Iterable)
+                .cast<String>()
+                .toList(growable: false)
+            : const [],
       );
     }
     return null;

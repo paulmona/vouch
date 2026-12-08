@@ -16,9 +16,9 @@ class RequestsApi {
 
   final ApiClient apiClient;
 
-  /// Approve once, always allow, or deny.
+  /// Approve once, allow for an hour, always allow, or deny.
   ///
-  /// Signed by the **decision key**, not the transport key. The first valid decision from any paired device wins. `always` is only valid for `sign_in` requests. The decision is bound to this request by the signed path and body, and to what the owner saw by `shown_digest`.
+  /// Signed by the **decision key**, not the transport key. The first valid decision from any paired device wins. Only the decisions in the request's `allowed_decisions` are accepted. The decision is bound to this request by the signed path and body, and to what the owner saw by `shown_digest`.
   ///
   /// Note: This method returns the HTTP [Response].
   ///
@@ -57,9 +57,9 @@ class RequestsApi {
     );
   }
 
-  /// Approve once, always allow, or deny.
+  /// Approve once, allow for an hour, always allow, or deny.
   ///
-  /// Signed by the **decision key**, not the transport key. The first valid decision from any paired device wins. `always` is only valid for `sign_in` requests. The decision is bound to this request by the signed path and body, and to what the owner saw by `shown_digest`.
+  /// Signed by the **decision key**, not the transport key. The first valid decision from any paired device wins. Only the decisions in the request's `allowed_decisions` are accepted. The decision is bound to this request by the signed path and body, and to what the owner saw by `shown_digest`.
   ///
   /// Parameters:
   ///

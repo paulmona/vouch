@@ -121,6 +121,9 @@ class _RequestScreenState extends State<RequestScreen> {
         r.decidedBy == ApprovalRequestDecidedByEnum.thisDevice
             ? const _Finished(Denied())
             : const _Finished(AnsweredElsewhere()),
+      // Only API calls end in `timed`, and this build does not list
+      // `api_call` in `supports`, so the server never sends it one.
+      ApprovalRequestStateEnum.timed => const _Finished(AnsweredElsewhere()),
       ApprovalRequestStateEnum.timeout => const _Finished(Expired()),
       ApprovalRequestStateEnum.cancelled => const _Finished(Withdrawn()),
     };
