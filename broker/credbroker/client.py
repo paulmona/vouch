@@ -24,7 +24,8 @@ USAGE = """usage: credbroker whoami
        credbroker logins
        credbroker approvals [--all]
        credbroker revoke --mine <login title>
-       credbroker revoke <agent> <login title>     (admins)"""
+       credbroker revoke <agent> <login title>     (admins)
+       credbroker grant ...                        (root: API grants; see credbroker grant)"""
 
 
 def parse(argv: list[str]) -> tuple[str, dict]:
@@ -43,6 +44,9 @@ def parse(argv: list[str]) -> tuple[str, dict]:
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["grant"]:
+        from .grantcli import main as grant
+        return grant(sys.argv[2:])
     op, args = parse(sys.argv[1:])
     try:
         resp = call(op, **args)
