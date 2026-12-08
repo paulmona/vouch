@@ -20,10 +20,8 @@ writes that TOML. It never holds a key, only the reference to one.
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import re
-import socket
 import tomllib
 import unicodedata
 from collections.abc import Callable, Iterable
@@ -31,6 +29,9 @@ from dataclasses import dataclass
 from urllib.parse import unquote_to_bytes, urlsplit
 
 from .approval import _BLANK, _HIDDEN
+from .net import PRIVATE, lookup  # noqa: F401 - used through this module
+from .net import is_ip as _is_ip  # noqa: F401
+from .net import private as _private
 from .stores import SecretError, scheme_of
 
 METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
@@ -230,38 +231,6 @@ def _line(value, what: str, most: int) -> str:
     if any(unicodedata.category(c) in _HIDDEN or c in _BLANK for c in value):
         raise GrantError(f"{what} has a control or invisible character")
     return value
-
-
-# Where a key may travel unencrypted, if the owner says so: this machine and the private ranges.
-PRIVATE = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
-                                             "::1/128", "fc00::/7", "fe80::/10")]
-
-
-def _private(host: str, resolve: Callable[[str], Iterable[str]]) -> bool:
-    try:
-        addresses = [host] if _is_ip(host) else list(resolve(host))
-    except OSError:
-        return False
-
-    def private(a: str) -> bool:
-        if not _is_ip(a):
-            return False
-        ip = ipaddress.ip_address(a)
-        ip = getattr(ip, "ipv4_mapped", None) or ip
-        return any(ip.version == n.version and ip in n for n in PRIVATE)
-    return bool(addresses) and all(private(a) for a in addresses)
-
-
-def _is_ip(host: str) -> bool:
-    try:
-        ipaddress.ip_address(host)
-        return True
-    except ValueError:
-        return False
-
-
-def lookup(host: str) -> list[str]:
-    return sorted({info[4][0] for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)})
 
 
 def _upstream(value, allow_plain_http: bool, resolve) -> str:

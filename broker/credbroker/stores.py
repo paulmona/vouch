@@ -11,6 +11,7 @@ No message or log line here carries a secret's value, and a store must keep to t
 from __future__ import annotations
 
 import asyncio
+import http.client
 import logging
 import os
 import re
@@ -28,6 +29,9 @@ log = logging.getLogger("credbroker")
 
 GROUP = "credbroker.secret_stores"
 TTL = 60  # how long a key that was read is kept, in memory only
+CHECK_TTL = 60  # how long "this key can be read" is believed
+FAIL_TTL = 15  # and "it cannot"
+STORE_TIMEOUT = 20  # for one read of a store
 LIST_TTL = 300  # 1Password allows 1,000 requests a day across every token
 
 
@@ -82,6 +86,8 @@ class Secrets:
         self._stores = stores
         self._clock = clock
         self._kept: dict[tuple[str, str], tuple[float, str]] = {}
+        # What check last found, and when: None, or the error it raised.
+        self._checked: dict[tuple[str, str], tuple[float, SecretError | None]] = {}
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     def _store(self, ref: str) -> SecretStore:
@@ -90,19 +96,56 @@ class Secrets:
             raise SecretError("no_store", f"no secret store is installed for {scheme}://")
         return self._stores[scheme]
 
+    @staticmethod
+    async def _timed(read):
+        """A store that does not answer must not hold a call, and the prompt behind it, for good."""
+        try:
+            return await asyncio.wait_for(read, STORE_TIMEOUT)
+        except TimeoutError:
+            raise SecretError("unreachable", "the secret store did not answer in time") from None
+
+    def _sweep(self) -> None:
+        """Nothing is kept past its time, a key least of all, whether or not it is asked for again."""
+        now = self._clock()
+        for key in [k for k, (at, _) in self._kept.items() if now - at >= TTL]:
+            del self._kept[key]
+        for key in [k for k, (at, error) in self._checked.items() if now - at >= (FAIL_TTL if error else CHECK_TTL)]:
+            del self._checked[key]
+        for key in [k for k, lock in self._locks.items() if not lock.locked() and k not in self._kept and k not in self._checked]:
+            del self._locks[key]
+
     async def check(self, agent: str, ref: str) -> None:
-        await self._store(ref).check(agent, ref)
+        """Raises SecretError unless the key could be read just now. What the store said is remembered
+        for a minute, or for a quarter of one if it said no, so that calls which are going to be
+        refused anyway cannot spend the store's request limit: 1Password allows 1,000 a day."""
+        store, key = self._store(ref), (agent, ref)
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            self._sweep()
+            if key in self._checked:
+                error = self._checked[key][1]
+                if error:
+                    raise SecretError(error.code, str(error))
+                return
+            try:
+                await self._timed(store.check(agent, ref))
+            except SecretError as e:
+                self._checked[key] = (self._clock(), e)
+                raise
+            self._checked[key] = (self._clock(), None)
 
     async def resolve(self, agent: str, ref: str) -> str:
         store, key = self._store(ref), (agent, ref)
         async with self._locks.setdefault(key, asyncio.Lock()):
-            kept = self._kept.get(key)
-            if kept and self._clock() - kept[0] < TTL:
-                return kept[1]
-            self._kept.pop(key, None)
-            value = await store.resolve(agent, ref)
-            if not isinstance(value, str) or not value:
-                raise SecretError("no_field", "the secret is empty")
+            self._sweep()
+            if key in self._kept:
+                return self._kept[key][1]
+            try:
+                value = await self._timed(store.resolve(agent, ref))
+                if not isinstance(value, str) or not value:
+                    raise SecretError("no_field", "the secret is empty")
+            except SecretError as e:
+                self._checked[key] = (self._clock(), e)  # the next check need not ask the store to learn the same
+                raise
             self._kept[key] = (self._clock(), value)
             return value
 
@@ -111,8 +154,11 @@ class Secrets:
         kept = self._kept.get((agent, ref))
         return bool(kept) and self._clock() - kept[0] < TTL
 
-    def forget(self) -> None:
-        self._kept.clear()
+    def forget(self, ref: str | None = None) -> None:
+        """Drop what is kept: everything, or everything for one reference (its grant was removed or changed)."""
+        for kept in (self._kept, self._checked):
+            for key in [k for k in kept if ref is None or k[1] == ref]:
+                del kept[key]
 
 
 class OnePasswordStore:
@@ -129,6 +175,7 @@ class OnePasswordStore:
         self._clients: dict[str, object] = {}
         self._vaults: dict[str, list] = {}
         self._items: dict[tuple[str, str], tuple[float, list]] = {}
+        self._starting: dict[str, asyncio.Lock] = {}
 
     @staticmethod
     def parse(ref: str) -> tuple[str, str, str]:
@@ -152,17 +199,20 @@ class OnePasswordStore:
         if agent not in self._tokens:
             raise SecretError("denied", f"{agent} has no 1Password service account")
         try:
-            if agent not in self._clients:
-                self._clients[agent] = await self._connect(self._tokens[agent])
-            client = self._clients[agent]
-            if agent not in self._vaults:
-                self._vaults[agent] = await client.vaults.list()
-            v = self._one(self._vaults[agent], "vault", vault_name)
-            listed = self._items.get((agent, v.id))
-            if not listed or self._clock() - listed[0] >= LIST_TTL:
-                listed = (self._clock(), [o for o in await client.items.list(v.id)
-                                          if getattr(o.state, "value", o.state) == "active"])
-                self._items[agent, v.id] = listed
+            # One at a time for an agent: its first calls, for several keys at once, would otherwise
+            # each sign in and each list the vaults and the items.
+            async with self._starting.setdefault(agent, asyncio.Lock()):
+                if agent not in self._clients:
+                    self._clients[agent] = await self._connect(self._tokens[agent])
+                client = self._clients[agent]
+                if agent not in self._vaults:
+                    self._vaults[agent] = await client.vaults.list()
+                v = self._one(self._vaults[agent], "vault", vault_name)
+                listed = self._items.get((agent, v.id))
+                if not listed or self._clock() - listed[0] >= LIST_TTL:
+                    listed = (self._clock(), [o for o in await client.items.list(v.id)
+                                              if getattr(o.state, "value", o.state) == "active"])
+                    self._items[agent, v.id] = listed
             try:
                 overview = self._one(listed[1], "item", item_name)
             except SecretError:
@@ -220,7 +270,7 @@ class VaultStore:
             if e.status == 403:
                 raise SecretError("denied", "Vault: the broker's AppRole may not read that path") from None
             raise SecretError("unreachable", "Vault could not be read: " + (f"HTTP {e.status}" if e.status else "no answer")) from None
-        except (OSError, KeyError, TypeError, ValueError) as e:
+        except (OSError, KeyError, TypeError, ValueError, http.client.HTTPException) as e:
             raise SecretError("unreachable", f"Vault could not be read: {type(e).__name__}") from None
         value = data.get(name) if isinstance(data, dict) else None
         if not isinstance(value, str) or not value:

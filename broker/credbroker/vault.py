@@ -1,11 +1,18 @@
 """Optional: HashiCorp Vault, read with the broker's AppRole. Its own secrets at startup, and API keys (stores.py)."""
 from __future__ import annotations
 
+import http.client
 import json
+import logging
 import re
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from . import net
+
+log = logging.getLogger("credbroker")
 
 
 class VaultError(Exception):
@@ -14,17 +21,48 @@ class VaultError(Exception):
         self.status = status  # the HTTP status, or None when Vault did not answer
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an error. Followed, it would take the Vault token to whatever address it named."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+# No proxy from the environment, and no redirects. Only ever given an http or https address.
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+_warned: set[str] = set()
+
+
+def check_addr(addr: str, resolve=net.lookup) -> str:
+    """VAULT_ADDR is https://. Plain http:// is taken only for an address on this machine or the
+    private network, where the AppRole and every secret then cross that network unencrypted."""
+    try:
+        u = urlsplit(addr)
+        host, _ = u.hostname, u.port
+    except (ValueError, AttributeError):
+        raise VaultError("VAULT_ADDR is not an address") from None
+    if u.scheme not in ("http", "https") or not host or u.username is not None or u.query or u.fragment:
+        raise VaultError("VAULT_ADDR must be an https:// address, with no user name, query or fragment")
+    if u.scheme == "http":
+        if not net.private(host, resolve):
+            raise VaultError("VAULT_ADDR must be https://. Plain http:// is only taken for a private or loopback address")
+        if addr not in _warned:
+            _warned.add(addr)
+            log.warning("Vault is reached over plain http: the AppRole and every secret cross the network unencrypted")
+    return addr.rstrip("/")
+
+
 def _call(addr: str, method: str, path: str, token: str | None = None, body: dict | None = None) -> dict:
-    req = urllib.request.Request(f"{addr.rstrip('/')}/v1/{path}", method=method,
+    req = urllib.request.Request(f"{check_addr(addr)}/v1/{path}", method=method,
                                  data=json.dumps(body).encode() if body is not None else None)
     if token:
         req.add_header("X-Vault-Token", token)
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with _opener.open(req, timeout=15) as r:
             raw = r.read()
     except urllib.error.HTTPError as e:
         raise VaultError(f"{method} {path}: HTTP {e.code}", e.code) from None
-    except OSError as e:
+    except (OSError, http.client.HTTPException) as e:
         raise VaultError(f"{method} {path}: {type(e).__name__}") from None
     return json.loads(raw) if raw else {}
 

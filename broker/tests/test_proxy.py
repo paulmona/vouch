@@ -502,6 +502,51 @@ def test_a_key_with_a_space_at_either_end_is_not_used(tmp_path, value):
     assert api.requests == [] and KEY.encode() not in anywhere(*result)
 
 
+def test_calls_that_are_denied_do_not_each_read_the_store(tmp_path, api):
+    """Every call is denied today, and each one read 1Password, which allows 1,000 reads a day."""
+    env = Env(tmp_path, api, approve=None)
+    for _ in range(30):
+        refused(env.get(), 403, "denied")
+    assert (env.keys.checks, env.keys.reads) == (1, 0)
+
+
+def test_an_agent_has_so_many_calls_a_minute_before_the_store_is_asked(tmp_path, api, monkeypatch):
+    monkeypatch.setattr(proxy, "MAX_PER_MINUTE", 5)
+    now = [0.0]
+    env = Env(tmp_path, api, clock=lambda: now[0])
+    env.keys.fail_check = SecretError("unreachable", "down")
+    for _ in range(5):
+        refused(env.get(), 502, "store_unavailable")
+    refused(env.get(), 429, "busy")
+    refused(env.get("/nope"), 403, "not_allowed")  # a call no rule allows is not counted and costs nothing
+    now[0] = 59.9
+    refused(env.get(), 429, "busy")
+    now[0] = 60.0
+    refused(env.get(), 502, "store_unavailable")
+    assert env.asked == [] and api.requests == []
+
+
+def test_only_the_code_of_a_store_error_is_logged(env, api, caplog):
+    """The text is the store's own, and a store from another package could put a value in it."""
+    env.keys.fail_check = SecretError("not_found", f"quoted by mistake: {KEY}")
+    with caplog.at_level(logging.DEBUG):
+        refused(env.get(), 502, "store_unavailable")
+        env.keys.fail_check = None
+        env.proxy.secrets.forget()
+        env.keys.fail_read = SecretError("denied", f"quoted again: {KEY}")
+        refused(env.get(), 502, "store_unavailable")
+    assert "the key cannot be read: not_found" in caplog.text and "the key cannot be read: denied" in caplog.text
+    assert KEY not in caplog.text and "quoted" not in caplog.text
+
+
+def test_a_grant_that_changed_takes_its_kept_key_with_it(tmp_path, api):
+    env = changed_while_waiting(tmp_path, api, lambda env: None)
+    assert env.get()[0] == 200 and env.proxy.secrets.known("research", "test://movies")
+    env.proxy.approve = changed_while_waiting(sub(tmp_path, "x"), api, lambda _: env.store.remove_api_grant("movies", "root")).proxy.approve
+    refused(env.get(), 403, "not_allowed")
+    assert not env.proxy.secrets.known("research", "test://movies")
+
+
 def test_the_store_is_checked_once_then_trusted_for_a_minute(env, api):
     for _ in range(3):
         assert env.get()[0] == 200
