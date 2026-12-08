@@ -747,9 +747,10 @@ components:
         such a request is left out of listPendingRequests and answers 404 to
         getRequest and decideRequest, and a notice arrives as an `alert` push.
 
-        Send the full list with every checkIn, and at pairing. A check-in
-        without the field means the app can show none of these, so an older
-        build keeps working. Names the server does not know are ignored.
+        Send the full list with every checkIn, and at pairing. An empty list
+        and a check-in without the field mean the same: the app can show none
+        of these, so an older build keeps working. Names the server does not
+        know are ignored.
 
     PairResponse:
       type: object
@@ -939,7 +940,7 @@ components:
                 binary: { type: boolean, description: "True when the body is not text that can be shown: show its type and size only." }
                 text:
                   type: [string, "null"]
-                  description: "The first 8192 bytes at most, as UTF-8. May have line breaks and tabs. Null when `binary` is true."
+                  description: "The first 8192 bytes at most, as UTF-8. Cut on a character boundary, never inside a multi-byte sequence, so it never has a U+FFFD from the cut. May have line breaks and tabs. Null when `binary` is true."
             - type: "null"
 
     GrantChange:

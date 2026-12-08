@@ -33,7 +33,7 @@ class ApiCallRaw {
   /// True when the body is not text that can be shown: show its type and size only.
   bool binary;
 
-  /// The first 8192 bytes at most, as UTF-8. May have line breaks and tabs. Null when `binary` is true.
+  /// The first 8192 bytes at most, as UTF-8. Cut on a character boundary, never inside a multi-byte sequence, so it never has a U+FFFD from the cut. May have line breaks and tabs. Null when `binary` is true.
   String? text;
 
   @override
