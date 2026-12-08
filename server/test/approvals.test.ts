@@ -19,8 +19,9 @@ function setup(now?: () => number) {
   const approvals = new Approvals(db, log, now);
   open.push(approvals);
   approvals.start();
-  const app = buildListener("broker", { log, db, approvals, devices: new Devices(db, log), roots: [] });
-  brokerRoutes(app, approvals, new Alerts(db, log));
+  const devices = new Devices(db, log);
+  const app = buildListener("broker", { log, db, approvals, devices, roots: [] });
+  brokerRoutes(app, approvals, new Alerts(db, log), devices);
   return { db, approvals, app };
 }
 

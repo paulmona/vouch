@@ -1,8 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
+import type { Longest } from "./detail.ts";
 import type { Logger } from "./log.ts";
 
-export type Kind = "sign_in" | "sms_contact";
-export type State = "pending" | "once" | "always" | "deny" | "timeout" | "cancelled";
+export type Kind = "sign_in" | "sms_contact" | "api_call" | "grant_change";
+export type State = "pending" | "once" | "timed" | "always" | "deny" | "timeout" | "cancelled";
 
 export interface Approval {
   request_id: string;
@@ -21,10 +22,14 @@ export interface Approval {
   sms_phone: string | null;
   sms_name: string | null;
   sms_reason: string | null;
+  // Only for api_call and grant_change: the most the owner may grant, and what the
+  // phone shows, as JSON (ApiCall or GrantChange in detail.ts).
+  longest: Longest | null;
+  detail: string | null;
 }
 
 export type NewApproval = Pick<Approval, "request_id" | "kind" | "agent" | "site" | "login_title" | "expires_at"> &
-  Partial<Pick<Approval, "sms_phone" | "sms_name" | "sms_reason">>;
+  Partial<Pick<Approval, "sms_phone" | "sms_name" | "sms_reason" | "longest" | "detail">>;
 
 // Called after the change is stored. They must not throw (push does its own logging).
 export interface ApprovalHooks {
@@ -52,10 +57,11 @@ export class Approvals {
     this.#now = now;
   }
 
-  // Newest first; only requests still open to an answer.
-  pending(limit: number): Approval[] {
+  // Newest first; only requests still open to an answer, and only of the kinds asked for.
+  pending(limit: number, kinds: readonly Kind[]): Approval[] {
     return this.#db.prepare(`SELECT * FROM approvals WHERE state = 'pending' AND expires_at > ?
-      ORDER BY created_at DESC LIMIT ?`).all(this.#iso(), limit) as unknown as Approval[];
+      AND kind IN (SELECT value FROM json_each(?)) ORDER BY created_at DESC LIMIT ?`)
+      .all(this.#iso(), JSON.stringify(kinds), limit) as unknown as Approval[];
   }
 
   pendingOfKind(kind: Kind): Approval[] {
@@ -111,13 +117,14 @@ export class Approvals {
     const existing = this.get(a.request_id);
     if (existing) {
       const same = existing.kind === a.kind && existing.agent === a.agent && existing.site === a.site &&
-        existing.login_title === a.login_title && existing.expires_at === a.expires_at;
+        existing.login_title === a.login_title && existing.expires_at === a.expires_at &&
+        existing.longest === (a.longest ?? null) && existing.detail === (a.detail ?? null);
       return same ? { approval: existing, created: false } : { conflict: existing };
     }
     this.#db.prepare(`INSERT INTO approvals (request_id, kind, agent, site, login_title, created_at, expires_at,
-        sms_phone, sms_name, sms_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        sms_phone, sms_name, sms_reason, longest, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(a.request_id, a.kind, a.agent, a.site, a.login_title, this.#iso(), a.expires_at,
-        a.sms_phone ?? null, a.sms_name ?? null, a.sms_reason ?? null);
+        a.sms_phone ?? null, a.sms_name ?? null, a.sms_reason ?? null, a.longest ?? null, a.detail ?? null);
     this.#log.info({ request_id: a.request_id, kind: a.kind, agent: a.agent, site: a.site }, "approval_created");
     this.#arm(a.request_id, a.expires_at);
     const approval = this.get(a.request_id)!;

@@ -164,7 +164,8 @@ test("a paired device reads an alert's text; an unknown id is 404; no signature,
   const r = await s.get("/v1/alerts/alert_0001", s.signed("/v1/alerts/alert_0001"));
   assert.equal(r.statusCode, 200, r.body);
   assert.deepEqual({ ...(r.json() as object), created_at: "" },
-    { alert_id: "alert_0001", severity: "critical", title: "Password found", body: "research/Example in a transcript", created_at: "" });
+    { alert_id: "alert_0001", severity: "critical", title: "Password found", body: "research/Example in a transcript", created_at: "",
+      category: "alert" });
   assert.equal((await s.get("/v1/alerts/alert_9999", s.signed("/v1/alerts/alert_9999"))).statusCode, 404);
   assert.equal((await s.get("/v1/alerts/alert_0001", {})).statusCode, 401);
 });

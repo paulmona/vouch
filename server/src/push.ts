@@ -1,7 +1,11 @@
 import type { Approval } from "./approvals.ts";
-import type { Device, Devices } from "./devices.ts";
+import { supports, type Device, type Devices } from "./devices.ts";
 import type { Fcm, PushData } from "./fcm.ts";
 import type { Logger } from "./log.ts";
+
+// A phone is told only about requests its app can show.
+const canShow = (a: Approval) => (d: Device): boolean =>
+  (a.kind !== "api_call" && a.kind !== "grant_change") || supports(d, a.kind);
 
 export interface Sender {
   send: Fcm["send"];
@@ -28,13 +32,14 @@ export class Push {
 
   async request(a: Approval): Promise<void> {
     const ttl = (Date.parse(a.expires_at) - this.#now()) / 1000;
-    const results = await this.#broadcast({ v: "1", kind: "request", request_id: a.request_id }, ttl, a.request_id);
+    const results = await this.#broadcast({ v: "1", kind: "request", request_id: a.request_id }, ttl, a.request_id, null,
+      canShow(a));
     if (results.includes("sent")) this.#onSent(a.request_id, new Date(this.#now()).toISOString());
   }
 
   // Everyone but the device that answered (if one did) drops the request.
   async clear(a: Approval): Promise<void> {
-    await this.#broadcast({ v: "1", kind: "clear", request_id: a.request_id }, 300, a.request_id, a.device_id);
+    await this.#broadcast({ v: "1", kind: "clear", request_id: a.request_id }, 300, a.request_id, a.device_id, canShow(a));
   }
 
   async heartbeat(heartbeatId: string): Promise<void> {
@@ -45,14 +50,24 @@ export class Push {
     await this.#broadcast({ v: "1", kind: "alert", alert_id: alertId }, 24 * 3600, null, except);
   }
 
+  // A notice asks nothing. A phone whose app predates notices is told as an alert,
+  // which it knows how to open; the record it fetches is the same.
+  async notice(alertId: string): Promise<void> {
+    await Promise.all([
+      this.#broadcast({ v: "1", kind: "notice", alert_id: alertId }, 24 * 3600, null, null, (d) => supports(d, "notice")),
+      this.#broadcast({ v: "1", kind: "alert", alert_id: alertId }, 24 * 3600, null, null, (d) => !supports(d, "notice")),
+    ]);
+  }
+
   // Silent: a text was stored or sent; the app refetches its SMS views. No id
   // and no number goes through Firebase.
   async smsUpdated(): Promise<string[]> {
     return this.#broadcast({ v: "1", kind: "sms_updated" }, 300);
   }
 
-  async #broadcast(data: PushData, ttl: number, requestId: string | null = null, except: string | null = null) {
-    const targets = this.#devices.pushable().filter((d) => d.device_id !== except);
+  async #broadcast(data: PushData, ttl: number, requestId: string | null = null, except: string | null = null,
+    only: (d: Device) => boolean = () => true) {
+    const targets = this.#devices.pushable().filter((d) => d.device_id !== except && only(d));
     if (!this.#sender) {
       if (targets.length) this.#log.warn({ kind: data.kind, request_id: requestId }, "push_disabled");
       return [];

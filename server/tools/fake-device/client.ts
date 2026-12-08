@@ -3,10 +3,12 @@
 // attestation, so it pairs only with a server whose policy.require_user_auth is
 // false.
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
+import type { ApiCall, GrantChange } from "../../src/detail.ts";
+import { CAPABILITIES } from "../../src/devices.ts";
 import { shownDigest } from "../../src/shown.ts";
 import { canonical } from "../../src/signing.ts";
 
-export type Decision = "once" | "always" | "deny";
+export type Decision = "once" | "timed" | "always" | "deny";
 
 export interface DeviceState {
   server: string;
@@ -39,7 +41,14 @@ export interface RequestView {
   state: string;
   decided_at: string | null;
   decided_by: "this_device" | "other_device" | null;
+  allowed_decisions?: string[];
+  timed_seconds?: number | null;
+  api_call?: ApiCall;
+  grant_change?: GrantChange;
 }
+
+// What this stand-in for the app says it can show.
+export const SUPPORTS = [...CAPABILITIES];
 
 const spki = (k: KeyObject) => createPublicKey(k).export({ type: "spki", format: "der" }).toString("base64url");
 const pkcs8 = (k: KeyObject) => k.export({ type: "pkcs8", format: "der" }).toString("base64url");
@@ -104,6 +113,7 @@ export class FakeDevice {
       push_token: opts.pushToken ?? "fake-device-no-push",
       name: opts.name ?? "Fake device",
       platform: "android",
+      supports: SUPPORTS,
     });
     const r = await send(server, "POST", "/v1/devices/pair", body, transport);
     const response = r.body as Record<string, unknown>;
@@ -184,7 +194,7 @@ export class FakeDevice {
   }
 
   async checkin(heartbeatId: string | null = null): Promise<void> {
-    await this.#call("POST", "/v1/devices/me/checkin", { heartbeat_id: heartbeatId });
+    await this.#call("POST", "/v1/devices/me/checkin", { heartbeat_id: heartbeatId, supports: SUPPORTS });
   }
 
   async setPushToken(token: string): Promise<void> {

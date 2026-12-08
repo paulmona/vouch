@@ -11,7 +11,7 @@ export interface ServiceAccount {
   token_uri: string;
 }
 
-export type PushData = { v: "1"; kind: "request" | "clear" | "heartbeat" | "alert" | "sms_updated" } & Record<string, string>;
+export type PushData = { v: "1"; kind: "request" | "clear" | "heartbeat" | "alert" | "notice" | "sms_updated" } & Record<string, string>;
 export type SendResult = "sent" | "invalid_token" | "failed";
 
 const SCOPE = "https://www.googleapis.com/auth/firebase.messaging";
@@ -109,6 +109,18 @@ export class Fcm {
           sound: "default",
           "interruption-level": "active",
           "thread-id": "alerts",
+          "content-available": 1,
+        } },
+      };
+    }
+    if (kind === "notice") {
+      return {
+        headers: { "apns-priority": "10", "apns-push-type": "alert", "apns-expiration": expiration },
+        payload: { aps: {
+          alert: { title: "Vouch notice", body: "A setting on your server changed. Open Vouch for details." },
+          sound: "default",
+          "interruption-level": "active",
+          "thread-id": "notices",
           "content-available": 1,
         } },
       };

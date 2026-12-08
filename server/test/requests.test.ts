@@ -33,7 +33,7 @@ function setup() {
   const app = buildListener("app", deps);
   appRoutes(app, { config, approvals, devices, log, roots: [], limits: { perIpPerMinute: 1000, perDevicePerMinute: 1000 } });
   const broker = buildListener("broker", deps);
-  brokerRoutes(broker, approvals, new Alerts(db, log));
+  brokerRoutes(broker, approvals, new Alerts(db, log), devices);
 
   const phone = (name: string, bound: UserAuthBound = "attested") => {
     const decision = deviceKey();
@@ -75,7 +75,7 @@ test("fetch: the request in full, fetched_at recorded once per device, 404 for u
   const body = r.json();
   assert.deepEqual({ ...body, created_at: undefined, expires_at: undefined }, { request_id: id, kind: "sign_in",
     agent: "Research agent", site: "example.com", login_title: "Example", created_at: undefined, expires_at: undefined,
-    state: "pending", decided_at: null, decided_by: null });
+    state: "pending", decided_at: null, decided_by: null, allowed_decisions: ["once", "always", "deny"] });
   const first = s.approvals.get(id)!.fetched_at;
   assert.ok(first);
   await a.get(`/v1/requests/${id}`);

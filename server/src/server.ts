@@ -76,7 +76,7 @@ export async function start(config: Config, deps: Deps): Promise<Service> {
   };
   const alerts = deps.alerts ?? new Alerts(deps.db, deps.log);
   if (config.modules.credentials) {
-    brokerRoutes(listeners.broker, deps.approvals, alerts);
+    brokerRoutes(listeners.broker, deps.approvals, alerts, deps.devices);
   } else {
     listeners.broker.all("/v1/*", async (_req, reply) =>
       reply.code(403).send({ code: "module_disabled", message: "The credentials module is off on this server." }));

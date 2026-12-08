@@ -22,8 +22,9 @@ function setup() {
   open.push(approvals);
   approvals.start();
   const alerts = new Alerts(db, log);
-  const app = buildListener("broker", { log, db, approvals, devices: new Devices(db, log), roots: [] });
-  brokerRoutes(app, approvals, alerts);
+  const devices = new Devices(db, log);
+  const app = buildListener("broker", { log, db, approvals, devices, roots: [] });
+  brokerRoutes(app, approvals, alerts, devices);
   const post = (payload: object) => app.inject({ method: "POST", url: "/v1/approvals", payload });
   const alert = (payload: object) => app.inject({ method: "POST", url: "/v1/alerts", payload });
   return { db, approvals, alerts, app, post, alert };
