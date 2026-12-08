@@ -150,7 +150,7 @@ def test_broker_starts_and_serves_without_mqtt(tmp_path, monkeypatch):
         raise AssertionError("MQTT is off: no connection should be made")
     monkeypatch.setattr(server, "Bus", no_bus)
     monkeypatch.setattr(server.config, "load", lambda: Config({ME: Agent(name="research", uid=ME)}))
-    monkeypatch.setattr("credbroker.secretstore.load_secrets", lambda: {})
+    monkeypatch.setattr("credbroker.bootstrap.load_secrets", lambda: {})
     monkeypatch.setattr(server.config, "DB_PATH", str(tmp_path / "b.db"))
     monkeypatch.setattr(server.config, "SOCKET_PATH", str(tmp_path / "b.sock"))
     monkeypatch.setattr(server.grp, "getgrnam", lambda name: grp.getgrgid(os.getgid()))

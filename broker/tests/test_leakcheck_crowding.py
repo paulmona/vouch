@@ -45,7 +45,7 @@ def sent(monkeypatch, tmp_path):
     monkeypatch.setattr(leakcheck, "AgentVault", Vault)
     agents = {i: Agent(name, i, op_token_key="OP_" + name.upper()) for i, name in enumerate(PW, 1)}
     monkeypatch.setattr(leakcheck.config, "load", lambda: Config(agents, Leakcheck(roots=(str(tmp_path / "*"),)), mqtt))
-    monkeypatch.setattr("credbroker.secretstore.load_secrets", lambda: {"OP_ASSISTANT": "t", "OP_RESEARCH": "t"})
+    monkeypatch.setattr("credbroker.bootstrap.load_secrets", lambda: {"OP_ASSISTANT": "t", "OP_RESEARCH": "t"})
     alerts = {}
 
     def call(self, method, target, body=None):

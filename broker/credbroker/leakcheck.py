@@ -503,7 +503,7 @@ def _unfinished(places: list[str]) -> str:
 async def run(canary: bool = False) -> int:
     """`canary`: also plant a random fake secret in `leakcheck.canary_file`, to prove the
     whole path (scan, log line, and MQTT event when configured) works without touching a real one."""
-    from .secretstore import load_secrets
+    from .bootstrap import load_secrets
 
     cfg = config.load()
     canary_file = cfg.leakcheck.canary_file
