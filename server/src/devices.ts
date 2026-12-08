@@ -22,10 +22,22 @@ export interface Device {
   last_checkin_at: string | null;
   push_token_invalid_at: string | null;
   silent_since: string | null;
+  // What this phone's app can show, comma separated. "" for an app from before api_call.
+  supports: string;
 }
 
+// Things an app has to say it can show before the server sends them: a phone that
+// met a request kind it doesn't know would fail to read its whole list.
+export const CAPABILITIES = ["api_call", "grant_change", "notice"] as const;
+export type Capability = (typeof CAPABILITIES)[number];
+
+export const supports = (d: Pick<Device, "supports">, c: string): boolean => d.supports.split(",").includes(c);
+
 export type NewDevice = Pick<Device, "name" | "platform" | "decision_key" | "transport_key" | "push_token" |
-  "user_auth_bound" | "security_level">;
+  "user_auth_bound" | "security_level"> & { supports?: readonly string[] };
+
+// Unknown names are dropped: a newer app may list things this server has never heard of.
+const known = (list: readonly string[]): string => CAPABILITIES.filter((c) => list.includes(c)).join(",");
 
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 
@@ -64,9 +76,9 @@ export class Devices {
       const spent = this.#db.prepare(`UPDATE setup_tokens SET used_at = ?, device_id = ?
         WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`);
       this.#db.prepare(`INSERT INTO devices (device_id, name, platform, decision_key, transport_key, push_token,
-        user_auth_bound, security_level, paired_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        user_auth_bound, security_level, paired_at, supports) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(device_id, d.name, d.platform, d.decision_key, d.transport_key, d.push_token, d.user_auth_bound,
-          d.security_level, now);
+          d.security_level, now, known(d.supports ?? []));
       if (spent.run(now, device_id, hash(token), now).changes !== 1) {
         this.#db.exec("ROLLBACK");
         return undefined;
@@ -100,6 +112,16 @@ export class Devices {
   pushable(): Device[] {
     return this.#db.prepare("SELECT * FROM devices WHERE revoked_at IS NULL AND push_token != '' AND push_token_invalid_at IS NULL")
       .all() as unknown as Device[];
+  }
+
+  // Paired phones whose app can show this.
+  anySupports(c: Capability): boolean {
+    return this.list().some((d) => !d.revoked_at && supports(d, c));
+  }
+
+  // Each check-in says what the app can show; an app that says nothing can show none of it.
+  setSupports(id: string, list: readonly string[]): void {
+    this.#db.prepare("UPDATE devices SET supports = ? WHERE device_id = ?").run(known(list), id);
   }
 
   markPushInvalid(id: string): void {

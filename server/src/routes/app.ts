@@ -4,8 +4,9 @@ import { AttestationError, isP256, verifyAndroidAttestation } from "../attestati
 import { requireSignatures, type Limits } from "../auth.ts";
 import type { Alerts } from "../alerts.ts";
 import type { Config } from "../config.ts";
-import type { Approval, Approvals } from "../approvals.ts";
-import type { Device, Devices, UserAuthBound } from "../devices.ts";
+import type { Approval, Approvals, Kind } from "../approvals.ts";
+import { allowedDecisions, TIMED_SECONDS, type ApiCall, type Decision, type GrantChange } from "../detail.ts";
+import { supports, type Device, type Devices, type UserAuthBound } from "../devices.ts";
 import type { Heartbeat } from "../heartbeat.ts";
 import type { Logger } from "../log.ts";
 import { checkSignature } from "../signing.ts";
@@ -27,7 +28,15 @@ interface PairBody {
   push_token?: string | null;
   name: string;
   platform: "android" | "ios";
+  supports?: string[];
 }
+
+const supportsSchema = { type: "array", maxItems: 32, items: { type: "string", pattern: "^[a-z0-9_]{1,32}$" } };
+
+// The request kinds this phone's app can show. A phone that met one it doesn't
+// know would fail to read its whole list, sign-ins included, so it is never sent one.
+const kindsFor = (d: Device): Kind[] =>
+  ["sign_in", "sms_contact", ...(["api_call", "grant_change"] as const).filter((k) => supports(d, k))];
 
 const B64URL = "^[A-Za-z0-9_-]+$";
 const chainSchema = { type: "array", maxItems: 10, items: { type: "string", pattern: B64URL, maxLength: 8192 } };
@@ -87,6 +96,7 @@ export function appRoutes(app: FastifyInstance, { config, approvals, devices, he
           push_token: { type: ["string", "null"], minLength: 1, maxLength: 4096 },
           name: { type: "string", minLength: 1, maxLength: 64 },
           platform: { type: "string", enum: ["android", "ios"] },
+          supports: supportsSchema,
         },
       },
     },
@@ -148,7 +158,8 @@ export function appRoutes(app: FastifyInstance, { config, approvals, devices, he
         message: "This server requires a key that needs your fingerprint or PIN for every use." });
     }
     const d = devices.pair(b.setup_token, { name: b.name, platform: b.platform, decision_key: b.public_key,
-      transport_key: b.transport_public_key, push_token: b.push_token ?? "", user_auth_bound: bound, security_level: level });
+      transport_key: b.transport_public_key, push_token: b.push_token ?? "", user_auth_bound: bound, security_level: level,
+      supports: b.supports ?? [] });
     if (!d) return refuse(req, reply, 401, "invalid_setup_token", "This pairing code has expired or was already used. Make a new one.");
     return reply.code(201).send({ device_id: d.device_id, server_name: config.server.name,
       policy: { require_user_auth: config.policy.requireUserAuth }, user_auth_bound: d.user_auth_bound,
@@ -164,23 +175,32 @@ export function appRoutes(app: FastifyInstance, { config, approvals, devices, he
     return reply.code(204).send();
   });
 
-  app.post<{ Body: { heartbeat_id?: string | null } }>("/v1/devices/me/checkin", {
+  app.post<{ Body: { heartbeat_id?: string | null; supports?: string[] } }>("/v1/devices/me/checkin", {
     schema: { body: { type: "object", additionalProperties: false,
-      properties: { heartbeat_id: { type: ["string", "null"], pattern: "^[A-Za-z0-9_-]{8,64}$" } } } },
+      properties: { heartbeat_id: { type: ["string", "null"], pattern: "^[A-Za-z0-9_-]{8,64}$" }, supports: supportsSchema } } },
   }, async (req, reply) => {
     heartbeat?.checkIn(req.device!.device_id, req.body.heartbeat_id ?? null);
+    // Said again at every check-in, so the record follows the app through an update or a downgrade.
+    devices.setSupports(req.device!.device_id, req.body.supports ?? []);
     return reply.code(204).send();
   });
 
   app.get<{ Querystring: { limit?: number } }>("/v1/requests/pending", {
     schema: { querystring: { type: "object", additionalProperties: false,
       properties: { limit: { type: "integer", minimum: 1, maximum: 50 } } } },
-  }, async (req) => ({ requests: approvals.pending(req.query.limit ?? 20).map((a) => requestView(a, req.device!)) }));
+  }, async (req) => ({ requests: approvals.pending(req.query.limit ?? 20, kindsFor(req.device!))
+    .map((a) => requestView(a, req.device!)) }));
+
+  // A request this phone's app cannot show is, to this phone, not there.
+  const visible = (id: string, d: Device): Approval | undefined => {
+    const a = approvals.get(id);
+    return a && kindsFor(d).includes(a.kind) ? a : undefined;
+  };
 
   app.get<{ Params: { request_id: string } }>("/v1/requests/:request_id", async (req, reply) => {
     const id = req.params.request_id;
     approvals.expireIfDue(id);
-    if (!approvals.get(id)) return reply.code(404).send({ code: "not_found", message: "No request with that id." });
+    if (!visible(id, req.device!)) return reply.code(404).send({ code: "not_found", message: "No request with that id." });
     approvals.recordFetch(id, req.device!.device_id);
     return requestView(approvals.get(id)!, req.device!);
   });
@@ -192,16 +212,16 @@ export function appRoutes(app: FastifyInstance, { config, approvals, devices, he
       request: requestView(final, device) };
   };
 
-  app.post<{ Params: { request_id: string }; Body: { decision: "once" | "always" | "deny"; shown_digest: string } }>("/v1/requests/:request_id/decision", {
+  app.post<{ Params: { request_id: string }; Body: { decision: Decision; shown_digest: string } }>("/v1/requests/:request_id/decision", {
     config: { signedBy: "decision" },
     schema: { body: { type: "object", additionalProperties: false, required: ["decision", "shown_digest"],
-      properties: { decision: { type: "string", enum: ["once", "always", "deny"] },
+      properties: { decision: { type: "string", enum: ["once", "timed", "always", "deny"] },
         shown_digest: { type: "string", pattern: "^[0-9a-f]{64}$" } } } },
   }, async (req, reply) => {
     const id = req.params.request_id;
     const device = req.device!;
     approvals.expireIfDue(id);
-    const a = approvals.get(id);
+    const a = visible(id, device);
     if (!a) return reply.code(404).send({ code: "not_found", message: "No request with that id." });
     // The decision key's guarantee is only as good as what pairing proved about it.
     if (config.policy.requireUserAuth && device.user_auth_bound === "none") {
@@ -216,8 +236,8 @@ export function appRoutes(app: FastifyInstance, { config, approvals, devices, he
       return reply.code(409).send({ code: "shown_mismatch", message: "This request isn't the one the phone showed. Review it again.",
         request: requestView(a, device) });
     }
-    if (req.body.decision === "always" && a.kind !== "sign_in") {
-      return reply.code(422).send({ code: "decision_not_allowed", message: "Always allow is only for sign-in requests." });
+    if (!allowedDecisions(a.kind, a.longest).includes(req.body.decision)) {
+      return reply.code(422).send({ code: "decision_not_allowed", message: "This request can't be answered that way." });
     }
     if (!approvals.settle(id, req.body.decision, device.device_id)) {
       return reply.code(409).send(tooLate(approvals.get(id)!, device));
@@ -240,11 +260,17 @@ export function appRoutes(app: FastifyInstance, { config, approvals, devices, he
 }
 
 export function requestView(a: Approval, viewer: Device) {
+  const decisions = allowedDecisions(a.kind, a.longest);
+  const timed = decisions.includes("timed") ? TIMED_SECONDS : null;
   return { request_id: a.request_id, kind: a.kind, agent: a.agent, site: a.site, login_title: a.login_title,
     created_at: a.created_at, expires_at: a.expires_at, state: a.state, decided_at: a.decided_at,
     decided_by: a.device_id === null ? null : a.device_id === viewer.device_id ? "this_device" : "other_device",
+    allowed_decisions: decisions,
     // Present only on sms_contact requests, so other requests look exactly as before.
-    ...(a.kind === "sms_contact" ? { sms_contact: { phone: a.sms_phone, name: a.sms_name, reason: a.sms_reason } } : {}) };
+    ...(a.kind === "sms_contact" ? { sms_contact: { phone: a.sms_phone, name: a.sms_name, reason: a.sms_reason } } : {}),
+    ...(a.kind === "api_call" ? { timed_seconds: timed, api_call: JSON.parse(a.detail!) as ApiCall,
+      allowed_until: a.state === "timed" ? new Date(Date.parse(a.decided_at!) + TIMED_SECONDS * 1000).toISOString() : null } : {}),
+    ...(a.kind === "grant_change" ? { timed_seconds: timed, grant_change: JSON.parse(a.detail!) as GrantChange } : {}) };
 }
 
 export function deviceView(d: Device, config: Config) {

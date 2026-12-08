@@ -30,8 +30,8 @@ test("0006 rebuilds approvals without losing approvals or their fetches", () => 
     assert.equal(count(db, "approvals"), 25);
     assert.equal(count(db, "request_fetches"), 13);
     const strip = (r: Record<string, unknown>) => {
-      const { sms_phone, sms_name, sms_reason, ...rest } = r;
-      assert.deepEqual([sms_phone, sms_name, sms_reason], [null, null, null]);
+      const { sms_phone, sms_name, sms_reason, longest, detail, ...rest } = r;
+      assert.deepEqual([sms_phone, sms_name, sms_reason, longest, detail], [null, null, null, null, null]);
       return rest;
     };
     assert.deepEqual((db.prepare("SELECT * FROM approvals ORDER BY request_id").all() as Record<string, unknown>[]).map(strip),

@@ -15,7 +15,7 @@ class AlertsApi {
 
   final ApiClient apiClient;
 
-  /// The details behind an `alert` push.
+  /// The details behind an `alert` or `notice` push.
   ///
   /// Note: This method returns the HTTP [Response].
   ///
@@ -50,7 +50,7 @@ class AlertsApi {
     );
   }
 
-  /// The details behind an `alert` push.
+  /// The details behind an `alert` or `notice` push.
   ///
   /// Parameters:
   ///
@@ -79,7 +79,7 @@ class AlertsApi {
     return null;
   }
 
-  /// Alerts from the last 30 days, newest first.
+  /// Alerts and notices from the last 30 days, newest first.
   ///
   /// Note: This method returns the HTTP [Response].
   Future<Response> listAlertsWithHttpInfo({
@@ -109,7 +109,7 @@ class AlertsApi {
     );
   }
 
-  /// Alerts from the last 30 days, newest first.
+  /// Alerts and notices from the last 30 days, newest first.
   Future<ListAlerts200Response?> listAlerts({
     Future<void>? abortTrigger,
   }) async {

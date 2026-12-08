@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Vouch broker API
-  version: 1.0.0
+  version: 1.1.0
   summary: How an agent, or a broker acting for it, asks Vouch for approval.
   description: |
     Served on a Unix socket on the Vouch server, by default
@@ -15,7 +15,7 @@ info:
 
     **Flow.** Create an approval with your own `request_id`; Vouch pushes it to
     the owner's paired phones. Long-poll `GET /v1/approvals/{request_id}?wait=30`
-    until `state` is no longer `pending`. Approve-once and always-allow both
+    until `state` is no longer `pending`. `once`, `timed` and `always` all
     mean "go ahead"; anything else means "don't". Creating the same request
     again (same id, same fields) is safe, so retries after a dropped
     connection are fine.
@@ -52,7 +52,17 @@ paths:
   /v1/approvals:
     post:
       operationId: createApproval
-      summary: Ask the owner to approve a sign-in.
+      summary: Ask the owner to approve a sign-in, an API call or a change to a grant.
+      description: |
+        What else the body needs depends on `kind`:
+
+        - `sign_in`: `site`, and optionally `login_title`.
+        - `api_call`: `site` (the host the API is on), `longest` and `api_call`.
+        - `grant_change`: `grant_change` only. The server works out the site
+          the owner is shown from the grant's upstream address.
+
+        A field that belongs to another kind is refused. `api_call` and
+        `grant_change` requests go only to phones whose app can show them.
       requestBody:
         required: true
         content:
@@ -71,7 +81,11 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
         "403": { $ref: "#/components/responses/ModuleDisabled" }
         "409":
-          description: The `request_id` is already used by a different request.
+          description: >-
+            The `request_id` is already used by a different request (`bad_request`). Or `no_capable_device`: no
+            paired phone has a version of the app that can show an `api_call` or `grant_change` request, so
+            nothing was created and nobody was asked. Fail the agent's call at once with a message that says to
+            update the app.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -113,6 +127,55 @@ paths:
                 allOf:
                   - $ref: "#/components/schemas/Error"
                   - $ref: "#/components/schemas/Approval"
+  /v1/notices:
+    post:
+      operationId: createNotice
+      summary: Tell the owner's phones that a grant changed.
+      description: |
+        A notice asks nothing. It is how the owner learns of a change to a
+        grant that they did not make. The server writes the words from the
+        change you send, so a notice cannot be worded by whoever made the
+        change. It is stored and listed with the alerts. Sending the same
+        notice again is safe. At most thirty notices are accepted in an hour,
+        counted apart from alerts.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [notice_id, grant_change]
+              properties:
+                notice_id: { $ref: "#/components/schemas/RequestId" }
+                grant_change: { $ref: "#/components/schemas/GrantChange" }
+      responses:
+        "202":
+          description: Stored (or the same notice was already there) and pushed to the owner's phones.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [notice_id, created_at]
+                properties:
+                  notice_id: { $ref: "#/components/schemas/RequestId" }
+                  created_at: { type: string, format: date-time }
+        "400":
+          description: A field is missing or invalid.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "403": { $ref: "#/components/responses/ModuleDisabled" }
+        "409":
+          description: The `notice_id` is already used by a different notice or alert.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429":
+          description: "`rate_limited`: too many notices in the last hour."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
   /v1/alerts:
     post:
       operationId: createAlert
@@ -182,10 +245,10 @@ components:
     NewApproval:
       type: object
       additionalProperties: false
-      required: [request_id, kind, agent, site, expires_at]
+      required: [request_id, kind, agent, expires_at]
       properties:
         request_id: { $ref: "#/components/schemas/RequestId" }
-        kind: { type: string, enum: [sign_in] }
+        kind: { type: string, enum: [sign_in, api_call, grant_change] }
         agent:
           type: string
           minLength: 1
@@ -193,15 +256,17 @@ components:
           description: |
             The agent's display name, shown to the owner. One line of visible text:
             control characters, line breaks and invisible or direction-changing
-            characters are refused, and so is a blank value.
+            characters are refused, and so is a blank value. For a `grant_change`,
+            who made the change, such as the admin account.
           examples: ["Research agent"]
         site:
           type: string
           minLength: 1
           maxLength: 253
           description: |
-            The host the login is for, shown to the owner. A host name or an IP
-            address only: no scheme, port or path.
+            The host the login is for (`sign_in`) or the API is on (`api_call`),
+            shown to the owner. A host name or an IP address only: no scheme, port
+            or path. Required for those two kinds; refused on a `grant_change`.
           examples: ["example.com"]
         login_title:
           type: [string, "null"]
@@ -213,6 +278,133 @@ components:
           type: string
           format: date-time
           description: When to stop waiting, at most one hour ahead. An unanswered request becomes `timeout`.
+        longest:
+          type: string
+          enum: [once, timed, always]
+          description: |
+            Only for `api_call`, and required there: the most the owner may allow
+            from the phone, from the rule the call matched. `once` offers approve
+            once; `timed` adds allow for one hour; `always` adds always allow.
+            The server refuses an answer beyond it.
+        api_call: { $ref: "#/components/schemas/ApiCall" }
+        grant_change: { $ref: "#/components/schemas/GrantChange" }
+    ApiCall:
+      description: |
+        What the phone shows for an API call. You write `title` and `body_rows`;
+        the agent chose the rest. Every string must be visible text with no
+        control, invisible or direction-changing characters, or the request is
+        refused with 400 before any phone is asked. Never put the key, or any
+        header, in any field.
+      type: object
+      additionalProperties: false
+      required: [title, api_name, rule_name, rule_matches, method, path]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 120, description: "What the call does, in plain words. One line.", examples: ["Delete movie 123"] }
+        api_name: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,62}$", examples: ["movies"] }
+        api_description: { type: [string, "null"], minLength: 1, maxLength: 120, description: One line. }
+        rule_name: { type: string, minLength: 1, maxLength: 64, description: "The rule the call matched. One line." }
+        rule_matches:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items: { type: string, minLength: 1, maxLength: 200 }
+          description: Every method and path that rule covers, so the owner can see what a longer approval allows.
+          examples: [["POST /api/v3/movie", "DELETE /api/v3/movie/*"]]
+        method: { type: string, enum: [GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS] }
+        path:
+          type: string
+          maxLength: 2048
+          pattern: "^/[\\x21-\\x3e\\x40-\\x7e]*$"
+          description: The path as it will be sent, starting with `/`, without the query. Printable ASCII, no spaces.
+        query:
+          type: [string, "null"]
+          maxLength: 2048
+          pattern: "^[\\x21-\\x7e]*$"
+          description: The query string as it will be sent, without the `?`. Printable ASCII, no spaces.
+        reason: { type: [string, "null"], minLength: 1, maxLength: 500, description: "The agent's stated reason. One line." }
+        body_rows:
+          type: array
+          maxItems: 50
+          description: The body as labelled rows. Mask values under secret-looking names and shorten long ones before sending.
+          items:
+            type: object
+            additionalProperties: false
+            required: [label, value]
+            properties:
+              label: { type: string, minLength: 1, maxLength: 100, description: One line. }
+              value: { type: string, maxLength: 300, description: "May be empty. Line breaks are allowed; other control or invisible characters are not." }
+        body_rows_truncated: { type: boolean, description: "True when the body has more than the rows sent. Default false." }
+        raw:
+          description: The body as the agent sent it. Leave out, or send null, when the call has no body.
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [size_bytes, truncated, binary, text]
+              properties:
+                content_type: { type: [string, "null"], minLength: 1, maxLength: 100 }
+                size_bytes: { type: integer, minimum: 0, description: "The whole body's length in bytes." }
+                truncated: { type: boolean, description: "True when `text` is only the start of the body. Must be true whenever `text` is shorter than `size_bytes`; false for a binary body." }
+                binary: { type: boolean }
+                text:
+                  type: [string, "null"]
+                  description: |
+                    The first 8192 bytes at most, as UTF-8, cut on a character
+                    boundary. Line breaks (LF) and tabs are allowed. Null when
+                    `binary` is true, and only then. A body with any other control
+                    or invisible character, a carriage return included, is refused
+                    as text: send it as binary.
+            - type: "null"
+    GrantChange:
+      description: |
+        A grant before and after a change. For a `grant_change` approval, hold
+        the change until the answer is `once`. Every string must be one line of
+        visible text.
+      type: object
+      additionalProperties: false
+      required: [change, grant_name, before, after]
+      properties:
+        change:
+          type: string
+          enum: [added, changed, removed]
+          description: "`added` has only `after` (`before` is null), `removed` has only `before`, `changed` has both."
+        grant_name: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,62}$", examples: ["movies"] }
+        before:
+          oneOf:
+            - $ref: "#/components/schemas/GrantSnapshot"
+            - type: "null"
+        after:
+          oneOf:
+            - $ref: "#/components/schemas/GrantSnapshot"
+            - type: "null"
+    GrantSnapshot:
+      type: object
+      additionalProperties: false
+      required: [upstream, secret_ref, auth, agents, rules]
+      properties:
+        description: { type: [string, "null"], minLength: 1, maxLength: 120 }
+        upstream:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: |
+            The address calls are sent to: http or https, with no user name,
+            password, query or fragment. The server shows the owner its host in
+            ASCII, worked out from this; you cannot send that yourself.
+          examples: ["https://movies.example.com:7878"]
+        secret_ref: { type: string, minLength: 1, maxLength: 300, description: "Where the key is read from. A reference, never the key.", examples: ["op://Agents/Movies/api key"] }
+        auth: { type: string, minLength: 1, maxLength: 100, description: "How the key is sent, in words.", examples: ["X-Api-Key header"] }
+        agents: { type: array, maxItems: 20, items: { type: string, minLength: 1, maxLength: 64 } }
+        rules:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, matches, longest]
+            properties:
+              name: { type: string, minLength: 1, maxLength: 64 }
+              matches: { type: array, minItems: 1, maxItems: 20, items: { type: string, minLength: 1, maxLength: 200 } }
+              longest: { type: string, enum: [once, timed, always] }
     Approval:
       type: object
       required: [request_id, state, device_id, decided_at, push_sent_at, fetched_at]
@@ -220,8 +412,13 @@ components:
         request_id: { $ref: "#/components/schemas/RequestId" }
         state:
           type: string
-          enum: [pending, once, always, deny, timeout, cancelled]
-          description: "`once` and `always` mean approved; `always` also means the owner chose to allow this login from now on, which the broker records."
+          enum: [pending, once, timed, always, deny, timeout, cancelled]
+          description: |
+            `once`, `timed` and `always` mean approved. `always` also means the
+            owner chose to allow this from now on, and `timed` (only on an
+            `api_call`) for one hour from `decided_at`; the broker records
+            either. For an `api_call` they cover this agent's later calls to
+            the same API under the same rule.
         device_id:
           type: [string, "null"]
           description: The phone that answered.
@@ -260,5 +457,5 @@ components:
       type: object
       required: [code, message]
       properties:
-        code: { type: string, examples: ["bad_request", "not_found", "already_decided", "module_disabled"] }
+        code: { type: string, examples: ["bad_request", "not_found", "already_decided", "module_disabled", "no_capable_device"] }
         message: { type: string }

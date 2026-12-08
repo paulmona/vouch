@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Vouch app API
-  version: 0.4.0
+  version: 0.5.0
   summary: The contract between the Vouch mobile app and the Vouch server.
   description: |
     The mobile app talks to the Vouch server over HTTPS (behind a reverse
@@ -211,6 +211,7 @@ paths:
                 heartbeat_id:
                   type: [string, "null"]
                   description: The ID from the heartbeat push, or null for an app-open check-in.
+                supports: { $ref: "#/components/schemas/Supports" }
       responses:
         "204": { description: Recorded. }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -267,12 +268,13 @@ paths:
     post:
       operationId: decideRequest
       tags: [requests]
-      summary: Approve once, always allow, or deny.
+      summary: Approve once, allow for an hour, always allow, or deny.
       description: |
         Signed by the **decision key**, not the transport key. The first
-        valid decision from any paired device wins. `always` is only valid
-        for `sign_in` requests. The decision is bound to this request by the
-        signed path and body, and to what the owner saw by `shown_digest`.
+        valid decision from any paired device wins. Only the decisions in the
+        request's `allowed_decisions` are accepted. The decision is bound to
+        this request by the signed path and body, and to what the owner saw
+        by `shown_digest`.
       requestBody:
         required: true
         content:
@@ -293,7 +295,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ConflictError" }
         "422":
-          description: "`decision_not_allowed`, for example `always` on an `sms_contact` request."
+          description: "`decision_not_allowed`: the decision is not in the request's `allowed_decisions`, for example `always` on an `sms_contact` request."
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -303,7 +305,7 @@ paths:
     get:
       operationId: listAlerts
       tags: [alerts]
-      summary: Alerts from the last 30 days, newest first.
+      summary: Alerts and notices from the last 30 days, newest first.
       responses:
         "200":
           description: The alerts. Empty when there are none.
@@ -328,7 +330,7 @@ paths:
     get:
       operationId: getAlert
       tags: [alerts]
-      summary: The details behind an `alert` push.
+      summary: The details behind an `alert` or `notice` push.
       responses:
         "200":
           description: The alert.
@@ -730,6 +732,25 @@ components:
             without a token.
         name: { type: string, minLength: 1, maxLength: 64, examples: ["Pixel 9"] }
         platform: { $ref: "#/components/schemas/Platform" }
+        supports: { $ref: "#/components/schemas/Supports" }
+
+    Supports:
+      type: array
+      maxItems: 32
+      items: { type: string, pattern: "^[a-z0-9_]{1,32}$" }
+      examples: [["api_call", "grant_change", "notice"]]
+      description: |
+        What this build of the app can show, from: `api_call` and
+        `grant_change` (those request kinds, and with `api_call` the `timed`
+        decision and state), `notice` (the `notice` push). The server never
+        sends a phone a request kind or a push kind its app has not listed:
+        such a request is left out of listPendingRequests and answers 404 to
+        getRequest and decideRequest, and a notice arrives as an `alert` push.
+
+        Send the full list with every checkIn, and at pairing. An empty list
+        and a check-in without the field mean the same: the app can show none
+        of these, so an older build keeps working. Names the server does not
+        know are ignored.
 
     PairResponse:
       type: object
@@ -785,15 +806,26 @@ components:
         request_id: { $ref: "#/components/schemas/Id" }
         kind:
           type: string
-          enum: [sign_in, sms_contact]
-          description: "`sign_in`: an agent wants to use a login. `sms_contact`: an agent asks to text someone new (only when the sms module is on); details in `sms_contact`."
+          enum: [sign_in, sms_contact, api_call, grant_change]
+          description: |
+            `sign_in`: an agent wants to use a login. `sms_contact`: an agent
+            asks to text someone new (only when the sms module is on); details
+            in `sms_contact`. `api_call`: an agent wants to call an API with a
+            key it never sees; details in `api_call`. `grant_change`: someone
+            added, changed or removed a grant (which API an agent may call,
+            and where its key is sent), and the server is set to ask first;
+            details in `grant_change`. The last two are sent only to a phone
+            whose app lists them in `supports`.
         agent:
           type: string
           description: Display name of the requesting agent, e.g. Research agent.
           examples: ["Research agent"]
         site:
           type: string
-          description: Host the login is for (sign_in), or the E.164 number (sms_contact).
+          description: >-
+            Host the login is for (sign_in), the E.164 number (sms_contact), the host the API is on (api_call), or
+            the host the grant's key goes to after the change, or went to if the grant is removed (grant_change).
+            A host is in ASCII: an internationalised name is in its xn-- form.
           examples: ["example.com"]
         login_title:
           type: [string, "null"]
@@ -812,11 +844,35 @@ components:
                   description: "The agent's stated reason, shown as written."
                   examples: ["You asked me to confirm Tuesday's dinner with Sam."]
             - type: "null"
+        api_call:
+          description: Present only for `api_call` requests.
+          $ref: "#/components/schemas/ApiCall"
+        grant_change:
+          description: Present only for `grant_change` requests. Approving (`once`) lets the change take effect; nothing else is offered but `deny`.
+          $ref: "#/components/schemas/GrantChange"
+        allowed_decisions:
+          type: array
+          items: { type: string, enum: [once, timed, always, deny] }
+          examples: [[once, timed, always, deny]]
+          description: >-
+            The answers this request takes, in the order to show them. Offer exactly these; the server refuses any
+            other with `decision_not_allowed`. `deny` is always among them. Absent on servers older than API 0.5.0:
+            then `once`, `always` and `deny` for `sign_in`, and `once` and `deny` for `sms_contact`.
+        timed_seconds:
+          type: [integer, "null"]
+          examples: [3600]
+          description: How long a `timed` decision allows, in seconds. Null when `timed` is not offered. Present only on `api_call` and `grant_change` requests.
+        allowed_until:
+          description: When a `timed` decision stops allowing. Null unless `state` is `timed`. Present only on `api_call` requests.
+          oneOf:
+            - $ref: "#/components/schemas/Timestamp"
+            - type: "null"
         created_at: { $ref: "#/components/schemas/Timestamp" }
         expires_at: { $ref: "#/components/schemas/Timestamp" }
         state:
           type: string
-          enum: [pending, once, always, deny, timeout, cancelled]
+          enum: [pending, once, timed, always, deny, timeout, cancelled]
+          description: "`timed` appears only on `api_call` requests."
         decided_at:
           oneOf:
             - $ref: "#/components/schemas/Timestamp"
@@ -826,6 +882,119 @@ components:
           enum: [this_device, other_device, null]
           description: Who decided, from the calling device's point of view.
 
+    ApiCall:
+      description: |
+        One call an agent wants to make to an API. The server makes the call
+        with a key the agent never sees, once the owner approves. The broker
+        writes `title` and `body_rows`; the agent chooses the method, path,
+        query, body and reason. Every string has passed the server's check
+        for control and invisible characters, but show them as you show an
+        agent's name: marked, never trusted.
+
+        `timed` and `always` cover later calls too: any call by this agent to
+        this API that matches the same rule, which is to say any of
+        `rule_matches`. Say so on the card before the owner chooses either.
+      type: object
+      required: [title, api_name, api_description, rule_name, rule_matches, method, path, query, reason, body_rows, body_rows_truncated, raw]
+      properties:
+        title:
+          type: string
+          description: What the call does, in plain words, written by the broker from the method and path.
+          examples: ["Delete movie 123"]
+        api_name: { type: string, description: "The API's short name in the owner's setup.", examples: ["movies"] }
+        api_description: { type: [string, "null"], examples: ["Movie library"] }
+        rule_name: { type: string, description: "The rule of the grant that this call matched.", examples: ["change movies"] }
+        rule_matches:
+          type: array
+          description: "Every method and path the rule covers. `*` is one path segment, `**` any number."
+          items: { type: string }
+          examples: [["POST /api/v3/movie", "DELETE /api/v3/movie/*"]]
+        method: { type: string, enum: [GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS] }
+        path: { type: string, description: "The path as it will be sent, without the query.", examples: ["/api/v3/movie/123"] }
+        query: { type: [string, "null"], description: "The query string as it will be sent, without the `?`. Null when there is none.", examples: ["deleteFiles=true"] }
+        reason: { type: [string, "null"], description: "The agent's stated reason, shown as written. One line." }
+        body_rows:
+          type: array
+          description: >-
+            The request body as labelled rows, at most 50. A nested value has a dotted label. A value may be empty
+            and may have line breaks; values under secret-looking names are masked and long values shortened by
+            the broker. Empty when there is no body or it is not something that can be shown as rows.
+          items:
+            type: object
+            required: [label, value]
+            properties:
+              label: { type: string, examples: ["deleteFiles"] }
+              value: { type: string, examples: ["true"] }
+        body_rows_truncated: { type: boolean, description: "True when the body has more than the rows shown. Say so on the card." }
+        raw:
+          description: >-
+            The request body as the agent sent it, for a "Raw request" view. Null when the call has no body. The
+            body only: no headers, and never the key, which the broker adds after approval.
+          oneOf:
+            - type: object
+              required: [content_type, size_bytes, truncated, binary, text]
+              properties:
+                content_type: { type: [string, "null"], examples: ["application/json"] }
+                size_bytes: { type: integer, minimum: 0, description: "The whole body's length in bytes." }
+                truncated: { type: boolean, description: "True when `text` is only the start of the body. Mark it clearly." }
+                binary: { type: boolean, description: "True when the body is not text that can be shown: show its type and size only." }
+                text:
+                  type: [string, "null"]
+                  description: "The first 8192 bytes at most, as UTF-8. Cut on a character boundary, never inside a multi-byte sequence, so it never has a U+FFFD from the cut. May have line breaks and tabs. Null when `binary` is true."
+            - type: "null"
+
+    GrantChange:
+      description: |
+        A change to a grant. A grant says which API an agent may call, where
+        the server sends the key, and which calls each rule covers. A change
+        that points an existing key at another host would send the key
+        there, so show `upstream_host` of `after` prominently, and next to
+        the one in `before` when they differ.
+      type: object
+      required: [change, grant_name, before, after]
+      properties:
+        change:
+          type: string
+          enum: [added, changed, removed]
+          description: "`added` has only `after`, `removed` has only `before`, `changed` has both."
+        grant_name: { type: string, examples: ["movies"] }
+        before:
+          oneOf:
+            - $ref: "#/components/schemas/GrantSnapshot"
+            - type: "null"
+        after:
+          oneOf:
+            - $ref: "#/components/schemas/GrantSnapshot"
+            - type: "null"
+
+    GrantSnapshot:
+      type: object
+      required: [description, upstream, upstream_host, secret_ref, auth, agents, rules]
+      properties:
+        description: { type: [string, "null"], examples: ["Movie library"] }
+        upstream: { type: string, description: "The address calls are sent to, as it was typed.", examples: ["https://movies.example.com:7878"] }
+        upstream_host:
+          type: string
+          description: >-
+            Written by the server from `upstream`: the host in ASCII (an internationalised name in its xn-- form,
+            so a lookalike name cannot pass for another), with the port when it is not the scheme's own.
+          examples: ["movies.example.com:7878"]
+        secret_ref: { type: string, description: "Where the key is read from. A reference, never the key.", examples: ["op://Agents/Movies/api key"] }
+        auth: { type: string, description: "How the key is sent.", examples: ["X-Api-Key header"] }
+        agents: { type: array, items: { type: string }, description: "The agents that may use the grant.", examples: [["research"]] }
+        rules:
+          type: array
+          items:
+            type: object
+            required: [name, matches, longest]
+            properties:
+              name: { type: string, examples: ["read"] }
+              matches: { type: array, items: { type: string }, examples: [["GET /api/v3/**"]] }
+              longest:
+                type: string
+                enum: [once, timed, always]
+                description: The most the owner can allow from the phone for calls under this rule.
+
     DecisionRequest:
       type: object
       additionalProperties: false
@@ -833,7 +1002,8 @@ components:
       properties:
         decision:
           type: string
-          enum: [once, always, deny]
+          enum: [once, timed, always, deny]
+          description: "`timed` allows this and later calls under the same rule for the request's `timed_seconds`. Must be one of the request's `allowed_decisions`."
         shown_digest:
           description: |
             Lower-case hex SHA-256 of what the app displayed for this request,
@@ -848,6 +1018,34 @@ components:
             count in decimal, or `name=-\n` when the value is null. Values are
             the exact strings the server sent. Test vectors: `shown_digest` in
             `api/test-vectors.json`.
+
+            `api_call` and `grant_change` requests use a second format that
+            covers everything their cards show. The lines are written the same
+            way, a number in decimal and a boolean as `true` or `false`, after
+            the first line `vouch-shown-v2\n`. A name may repeat; order is as
+            given here and, within an array, as the server sent it.
+
+            1. `request_id`, `kind`, `agent`, `site`, `expires_at`,
+               `allowed_decisions` (joined with `,`), `timed_seconds`.
+            2. For `api_call`: `title`, `api_name`, `api_description`,
+               `rule_name`, one `rule_match` line per entry of `rule_matches`,
+               `method`, `path`, `query`, `reason`, then for each body row a
+               `row` line (its label) and a `val` line (its value),
+               `rows_truncated`, and then the raw body: `raw=-` when `raw` is
+               null, otherwise `raw` with the value `present`,
+               `raw_content_type`, `raw_size`, `raw_truncated`, `raw_binary`,
+               `raw_text`.
+            3. For `grant_change`: `change`, `grant_name`, then `before` and
+               `after` in turn. A null snapshot is the one line `before=-` (or
+               `after=-`). Otherwise the line `before` (or `after`) with the
+               value `present`, then `description`, `upstream`,
+               `upstream_host`, `secret_ref`, `auth`, one `agent` line per
+               agent, and for each rule a `rule` line (its name), a `longest`
+               line and one `match` line per entry of `matches`.
+
+            The raw body is in the digest although it is one tap away: it is
+            what is approved. `allowed_until`, `created_at`, `state` and the
+            other fields not named here are not in it.
 
             Required: a decision without it is refused with 400. When it does
             not match the server's record the answer is refused with
@@ -868,6 +1066,17 @@ components:
         title: { type: string, examples: ["A password is where an agent can read it"] }
         body: { type: string, examples: ["research/Example login (password) in /home/research/notes.md"] }
         created_at: { $ref: "#/components/schemas/Timestamp" }
+        category:
+          type: string
+          enum: [alert, notice]
+          description: >-
+            `alert`: the server reported a problem. `notice`: something happened that the owner should know of
+            and need not act on; today, a grant was added, changed or removed, and `grant_change` has the
+            details. The server writes a notice's `title` and `body`. Absent on servers older than API 0.5.0:
+            treat as `alert`.
+        grant_change:
+          description: Present only on a notice about a grant. The change has already taken effect.
+          $ref: "#/components/schemas/GrantChange"
 
     Error:
       type: object
@@ -928,12 +1137,13 @@ components:
         - `clear` + `request_id`: dismiss that request; another device answered or it ended.
         - `heartbeat` + `heartbeat_id`: no visible notification; call checkIn.
         - `alert` + `alert_id`: visible notification; fetch details with getAlert.
+        - `notice` + `alert_id`: visible notification, worded as news and not as a problem; fetch details with getAlert. Only to a phone whose app lists `notice` in `supports`; other phones get the same record as an `alert` push.
         - `sms_updated`: no visible notification, no ID (a number is never sent through Firebase); refetch listSmsConversations and any open thread. Only when the sms module is on.
       type: object
       required: [v, kind]
       properties:
         v: { type: string, const: "1" }
-        kind: { type: string, enum: [request, clear, heartbeat, alert, sms_updated] }
+        kind: { type: string, enum: [request, clear, heartbeat, alert, notice, sms_updated] }
         request_id: { $ref: "#/components/schemas/Id" }
         heartbeat_id: { $ref: "#/components/schemas/Id" }
         alert_id: { $ref: "#/components/schemas/Id" }

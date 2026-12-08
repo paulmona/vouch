@@ -13,8 +13,8 @@ server must run with policy.require_user_auth = false.
   pair --server URL <setup token>  the same, from the code \`vouch setup-code\` prints
   me                               this device as the server sees it
   pending                          list pending requests
-  decide <request id> once|always|deny
-  watch once|always|deny           answer every new request the same way, until stopped
+  decide <request id> once|timed|always|deny
+  watch once|timed|always|deny     answer every new request the same way, until stopped
   checkin [heartbeat id]           answer a heartbeat
 
 options:
@@ -33,7 +33,7 @@ const { values, positionals } = parseArgs({
   },
 });
 
-const DECISIONS = ["once", "always", "deny"];
+const DECISIONS = ["once", "timed", "always", "deny"];
 const asDecision = (s: string | undefined): Decision => {
   if (!s || !DECISIONS.includes(s)) usage();
   return s as Decision;

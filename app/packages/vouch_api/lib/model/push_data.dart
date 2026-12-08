@@ -267,6 +267,7 @@ enum PushDataKindEnum {
   clear._(r'clear'),
   heartbeat._(r'heartbeat'),
   alert._(r'alert'),
+  notice._(r'notice'),
   smsUpdated._(r'sms_updated'),
   ;
 
@@ -339,6 +340,8 @@ class PushDataKindEnumTypeTransformer {
           return PushDataKindEnum.heartbeat;
         case r'alert':
           return PushDataKindEnum.alert;
+        case r'notice':
+          return PushDataKindEnum.notice;
         case r'sms_updated':
           return PushDataKindEnum.smsUpdated;
         default:

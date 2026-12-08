@@ -43,7 +43,7 @@ approvals.hooks = {
 devices.purge();
 setInterval(() => devices.purge(), 3600 * 1000).unref();
 const alerts = new Alerts(db, log);
-alerts.created = (a) => void push.alert(a.alert_id).catch((err) => log.error({ alert_id: a.alert_id, err }, "push_failed"));
+alerts.created = (a) => void (a.category === "notice" ? push.notice(a.alert_id) : push.alert(a.alert_id)).catch((err) => log.error({ alert_id: a.alert_id, err }, "push_failed"));
 alerts.purge();
 setInterval(() => alerts.purge(), 3600 * 1000).unref();
 const heartbeat = new Heartbeat(db, push, log, config.heartbeat);
