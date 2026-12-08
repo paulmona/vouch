@@ -11,6 +11,8 @@ from pathlib import Path
 log = logging.getLogger("credbroker")
 
 SOCKET_PATH = os.environ.get("CREDBROKER_SOCKET", "/run/credbroker/broker.sock")
+# The same agents, speaking HTTP: API calls made through the broker (proxy.py).
+API_SOCKET_PATH = os.environ.get("CREDBROKER_API_SOCKET", "/run/credbroker/api.sock")
 SOCKET_GROUP = "credbroker-clients"
 DB_PATH = os.environ.get("CREDBROKER_DB", "/var/lib/credbroker/broker.db")
 CONFIG_FILE = Path(os.environ.get("CREDBROKER_CONFIG", "/etc/credbroker/config.toml"))
