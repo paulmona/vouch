@@ -37,12 +37,19 @@ METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 LONGEST = ("once", "timed", "always")
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 AGENT = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
-# A header the broker sets itself, or that changes how the request is framed, can't carry the key.
+# A header the broker sets itself, one that changes how the request is framed or which part of the
+# answer comes back, or one the agent may send: none can carry the key, and none can be added to
+# what an agent may send. The proxy (proxy.py) builds its own lists from these.
 RESERVED_HEADERS = {"host", "content-length", "transfer-encoding", "connection", "upgrade", "te", "trailer",
-                    "keep-alive", "proxy-authorization", "proxy-connection", "expect", "cookie"}
+                    "keep-alive", "expect", "cookie", "accept-encoding", "content-encoding", "content-type",
+                    "range", "if-range", "content-range", "request-range", "forwarded", "via"}
+RESERVED_PREFIXES = ("vouch-", "proxy-", "x-forwarded-")
+HEADER_NAME = re.compile(r"[!#$%&'*+.^`|~0-9A-Za-z-]+")  # a token, without the underscore some servers read as a hyphen
 HEADER = re.compile(r"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*([\x20-\x7e]*)")
 # One path segment of a pattern, as it is compared: no escapes, so nothing can be written two ways.
-SEGMENT = re.compile(r"[A-Za-z0-9._~!$&'()+,;=:@-]+")
+# No semicolon: see segments().
+SEGMENT = re.compile(r"[A-Za-z0-9._~!$&'()+,=:@-]+")
+MAX_FORWARD = 20
 MAX_RULES = MAX_MATCHES = MAX_AGENTS = 20
 MAX_PATH = 2048
 
@@ -75,6 +82,7 @@ class Grant:
     basic: bool = False
     username: str | None = None
     allow_plain_http: bool = False
+    forward: tuple[str, ...] = ()  # header names an agent may send, beyond the few every grant allows
 
     def as_dict(self) -> dict:
         """The TOML shape, with fields that are unset left out."""
@@ -90,6 +98,8 @@ class Grant:
         else:
             d["header"] = self.header
         d["agents"] = list(self.agents)
+        if self.forward:
+            d["forward"] = list(self.forward)
         if self.allow_plain_http:
             d["allow_plain_http"] = True
         d["rules"] = [{"name": r.name, "match": list(r.match), "longest": r.longest} for r in self.rules]
@@ -103,8 +113,14 @@ def segments(path: str) -> tuple[bytes, ...]:
 
     Refused: anything that could mean one path here and another at the API. That
     is `.` and `..`, an encoded slash or backslash, an escape that decodes to
-    another escape, an empty segment in the middle, and control characters.
+    another escape, an empty segment in the middle, and control characters. Also a
+    segment with a semicolon (Tomcat, Jetty and Spring drop `;...` and only then
+    look for `..`, so `..;` is `..` to them) and one that ends in a dot or a space
+    (which Windows and some frameworks drop, so `7.` is `7` to them).
     A trailing slash is kept, as a last empty segment.
+
+    The path is sent to the API as the agent wrote it, not rebuilt from these
+    segments. That is safe only while everything refused here stays refused.
     """
     if not isinstance(path, str) or not path.startswith("/"):
         raise PathError("the path must start with /")
@@ -122,6 +138,8 @@ def segments(path: str) -> tuple[bytes, ...]:
             raise PathError("the path has a . or .. segment")
         if any(c < 0x20 or c == 0x7f or c in b"/\\%" for c in seg):
             raise PathError("the path has an encoded slash, an encoded % or a control character")
+        if b";" in seg or seg.endswith((b".", b" ")):
+            raise PathError("the path has a part with a semicolon, or one that ends in a dot or a space")
         if not seg and i != len(parts) - 1:
             raise PathError("the path has an empty segment")
         out.append(seg)
@@ -138,12 +156,12 @@ def _pattern(text: str) -> tuple[str, tuple[str, ...]]:
         raise GrantError(f"{text!r}: is a method, a space and a path that starts with /")
     parts = tuple(path[1:].split("/"))
     for i, p in enumerate(parts):
-        if p in ("*", "**") or SEGMENT.fullmatch(p) and p not in (".", ".."):
+        if p in ("*", "**") or SEGMENT.fullmatch(p) and not p.endswith("."):
             continue
         if p == "" and i == len(parts) - 1:
             continue  # a trailing slash, or the path / itself
         raise GrantError(f"{text!r}: each part of the path is plain text, * (one part) or ** (any number). "
-                         "No % escapes, and * only on its own")
+                         "No % escapes, no semicolon, no dot at the end, and * only on its own")
     return method, parts
 
 
@@ -161,7 +179,12 @@ def _fits(pattern: tuple[str, ...], path: tuple[bytes, ...]) -> bool:
 
 
 def find_rule(grant: Grant, method: str, path: str) -> Rule | None:
-    """The first rule that covers this call, or None. Raises PathError for a path that is refused outright."""
+    """The first rule that covers this call, or None. Raises PathError for a path that is refused outright.
+
+    Matching is exact: case matters, and `/a` is not `/a/`. An API that is looser than that (one that
+    serves `/Admin` or `/admin/` as `/admin`) will serve under a broad rule what a narrower rule placed
+    before it was meant to single out. A narrow rule in front of a broad one protects a path only at
+    an API that is as strict as this."""
     segs = segments(path)
     method = method.upper() if isinstance(method, str) else ""
     for rule in grant.rules:
@@ -174,9 +197,12 @@ def find_rule(grant: Grant, method: str, path: str) -> Rule | None:
 
 def rule_hash(grant: Grant, rule: Rule) -> str:
     """Changes when what an approval of this rule would allow changes: the paths, how long the
-    phone may allow, where the call goes and which key it carries. A standing or timed approval
-    is stored with it and ends when it no longer matches."""
-    parts = ["vouch-rule-v1", grant.name, grant.upstream, grant.secret, rule.name, rule.longest, *sorted(rule.match)]
+    phone may allow, where the call goes and how it is checked, which key it carries and in which
+    header, and what else the agent may send. A standing or timed approval is stored with it and
+    ends when it no longer matches."""
+    parts = ["vouch-rule-v2", grant.name, grant.upstream, grant.secret, grant.ca or "", grant.header or "",
+             grant.username or "", "plain" if grant.allow_plain_http else "", ",".join(sorted(h.lower() for h in grant.forward)),
+             rule.name, rule.longest, *sorted(rule.match)]
     return hashlib.sha256("".join(f"{len(p.encode())}:{p}\n" for p in parts).encode()).hexdigest()
 
 
@@ -273,12 +299,32 @@ def _auth(d: dict) -> tuple[str | None, bool, str | None]:
     m = HEADER.fullmatch(header)
     if not m or m.group(2).count("{secret}") != 1 or "{secret}" in m.group(1):
         raise GrantError('header must be "Name: text" with {secret} once in the text, like "Authorization: Bearer {secret}"')
-    if m.group(1).lower() in RESERVED_HEADERS:
+    if reserved(m.group(1)):
         raise GrantError(f"header: {m.group(1)} cannot carry the key")
     return header, False, None
 
 
-FIELDS = {"description", "upstream", "ca", "secret", "header", "basic", "username", "agents", "allow_plain_http", "rules"}
+def reserved(name: str) -> bool:
+    low = name.lower()
+    return low in RESERVED_HEADERS or low.startswith(RESERVED_PREFIXES) or not HEADER_NAME.fullmatch(name)
+
+
+def _forward(value, header: str | None) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if (not isinstance(value, list) or len(value) > MAX_FORWARD or not all(isinstance(h, str) for h in value)
+            or len({h.lower() for h in value}) != len(value)):
+        raise GrantError(f"forward must be a list of at most {MAX_FORWARD} different header names")
+    carries = (header.partition(":")[0] if header else "authorization").lower()
+    for h in value:
+        if reserved(h) or h.lower() in ("authorization", carries):
+            raise GrantError(f"forward: {h!r} is not a header an agent may send. The broker sets it, it carries the key, "
+                             "or it changes how the request is read")
+    return tuple(value)
+
+
+FIELDS = {"description", "upstream", "ca", "secret", "header", "basic", "username", "agents", "forward", "allow_plain_http",
+          "rules"}
 
 
 def check(name: str, d: dict, resolve: Callable[[str], Iterable[str]] = lookup) -> Grant:
@@ -306,6 +352,7 @@ def check(name: str, d: dict, resolve: Callable[[str], Iterable[str]] = lookup) 
     except SecretError as e:
         raise GrantError(f"secret: {e}") from None
     header, basic, username = _auth(d)
+    forward = _forward(d.get("forward"), header)
     agents = d["agents"]
     if (not isinstance(agents, list) or not agents or len(agents) > MAX_AGENTS or len(set(map(str, agents))) != len(agents)
             or not all(isinstance(a, str) and AGENT.fullmatch(a) for a in agents)):
@@ -336,7 +383,7 @@ def check(name: str, d: dict, resolve: Callable[[str], Iterable[str]] = lookup) 
             clean.append(f"{method} /{'/'.join(parts)}")
         out.append(Rule(rname, tuple(clean), longest))
     return Grant(name=name, upstream=upstream, secret=secret, agents=tuple(agents), rules=tuple(out), description=description,
-                 ca=ca, header=header, basic=basic, username=username, allow_plain_http=plain)
+                 ca=ca, header=header, basic=basic, username=username, allow_plain_http=plain, forward=forward)
 
 
 # --- TOML ---

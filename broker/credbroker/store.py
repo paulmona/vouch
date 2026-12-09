@@ -73,6 +73,9 @@ MIGRATIONS = [
     );
     CREATE INDEX grant_changes_name ON grant_changes (grant_name, id);
     """,
+    """
+    ALTER TABLE grants ADD COLUMN forward TEXT NOT NULL DEFAULT '[]';
+    """,
 ]
 
 OUTCOME_FIELDS = {"login_id", "login_title", "decision", "notify_ms", "decide_ms", "fill_ms", "result"}
@@ -157,6 +160,7 @@ class Store:
         return Grant(name=row["name"], description=row["description"], upstream=row["upstream"], ca=row["ca"],
                      secret=row["secret"], header=row["header"], basic=row["username"] is not None, username=row["username"],
                      allow_plain_http=bool(row["allow_plain_http"]), agents=tuple(json.loads(row["agents"])),
+                     forward=tuple(json.loads(row["forward"])),
                      rules=tuple(Rule(r["name"], tuple(json.loads(r["match"])), r["longest"]) for r in rules))
 
     def api_grants(self) -> list[Grant]:
@@ -175,10 +179,10 @@ class Store:
                 self._db.execute("ROLLBACK")
                 return None
             self._q("DELETE FROM grants WHERE name = ?", (g.name,))
-            self._q("INSERT INTO grants (name, description, upstream, ca, secret, header, username, allow_plain_http, agents)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            self._q("INSERT INTO grants (name, description, upstream, ca, secret, header, username, allow_plain_http, agents,"
+                    " forward) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (g.name, g.description, g.upstream, g.ca, g.secret, g.header, g.username, int(g.allow_plain_http),
-                     json.dumps(list(g.agents))))
+                     json.dumps(list(g.agents)), json.dumps(list(g.forward))))
             for i, r in enumerate(g.rules):
                 self._q("INSERT INTO grant_rules (grant_name, position, name, match, longest) VALUES (?, ?, ?, ?, ?)",
                         (g.name, i, r.name, json.dumps(list(r.match)), r.longest))

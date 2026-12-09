@@ -1,5 +1,6 @@
 import dataclasses
 import io
+import json
 import os
 import sqlite3
 
@@ -96,6 +97,9 @@ def test_the_first_matching_rule_wins():
     "/api/%zz", "/api/%2", "/api/%",                                             # bad escapes
     "/api/%00", "/api/%0a", "/api/%0d%0a", "/api/%7f", "/api/a b", "/api/\tb", "/api/é", "/api/‮",
     "/api?x=1", "/api#x", "api/v3", "", "*", "http://evil.example/api", "/" + "a" * 2048,
+    # What Tomcat, Jetty and Spring read as .. once they have dropped the ;part, and what Windows reads as the name before it.
+    "/api/v3/..;/..;/..;/admin/users", "/api/v3/..;x=1/admin", "/api/v3/movie;jsessionid=1", "/api/v3/%3b", "/api/v3/a%3Bb",
+    "/api/v3/movie/7.", "/api/v3/movie/7%2e", "/api/v3/movie/7%20", "/api/v3/movie./files", "/api/v3/...",
 ])
 def test_path_tricks_are_refused_not_matched(movies, path):
     with pytest.raises(PathError):
@@ -118,7 +122,8 @@ def test_path_only_and_not_a_string():
 
 
 @pytest.mark.parametrize("line", ["GET", "GET api", "/api", "FETCH /api", "GET /api/%2e%2e", "GET /a*", "GET /a/**b", "GET /../x",
-                                  "GET /a//b", "GET /a?x=1", "GET /a b", "GET /a\\b", "* /api", "GET /" + "a" * 200, "", " "])
+                                  "GET /a//b", "GET /a?x=1", "GET /a b", "GET /a\\b", "* /api", "GET /" + "a" * 200, "", " ",
+                                  "GET /a;b", "GET /a/..;/b", "GET /a./b", "GET /a/b.", "GET /..."])
 def test_a_match_line_that_is_not_a_method_and_a_pattern(line):
     bad("rule 'read'", rules=[{"name": "read", "match": [line]}])
 
@@ -185,9 +190,38 @@ def test_plain_http_only_to_a_private_address_and_only_with_the_flag(upstream, a
 
 @pytest.mark.parametrize("header", ["X-Api-Key", "X-Api-Key: fixed", "X-Api-Key: {secret} {secret}", "{secret}: x", ": {secret}",
                                     "X Api Key: {secret}", "X-Api-Key: {secret}\r\nX-Other: 1", "X-Api-Key: {secret}\n", "Host: {secret}",
-                                    "Cookie: session={secret}", "Content-Length: {secret}", "transfer-encoding: {secret}", "X-Kéy: {secret}", 5])
+                                    "Cookie: session={secret}", "Content-Length: {secret}", "transfer-encoding: {secret}", "X-Kéy: {secret}", 5,
+                                    "Accept-Encoding: {secret}", "Range: {secret}", "If-Range: {secret}", "Vouch-Key: {secret}",
+                                    "vouch-reason: {secret}", "Proxy-Thing: {secret}", "Proxy-Authorization: {secret}",
+                                    "X-Forwarded-For: {secret}", "Connection: {secret}", "Keep-Alive: {secret}", "TE: {secret}",
+                                    "Trailer: {secret}", "Upgrade: {secret}", "Expect: {secret}", "Via: {secret}", "Forwarded: {secret}",
+                                    "Content-Type: {secret}", "Content-Encoding: {secret}", "Content-Range: {secret}",
+                                    "Request-Range: {secret}", "X_Api_Key: {secret}", "X-Api_Key: {secret}"])
 def test_header_is_one_header_with_the_key_once(header):
     bad("header", header=header)
+
+
+def test_the_reserved_names_cover_all_that_the_proxy_sets_or_keeps_to_itself():
+    from credbroker import proxy
+    sets = {"host", "accept-encoding", "connection", "content-length"}
+    for name in (proxy.HOP | sets | {"range", "if-range", "content-range", "vouch-reason", "x-forwarded-host"}) - {"authorization"}:
+        assert grants.reserved(name), name
+        bad("header", header=f"{name}: {{secret}}")
+    for name in proxy.SENT - {"content-type"}:
+        assert not grants.reserved(name)
+    assert check("x", table(header="Authorization: Bearer {secret}"), no_dns)
+
+
+def test_forward_names_the_extra_headers_an_agent_may_send():
+    g = check("x", table(forward=["X-Request-Id", "Cookie-Consent"]), no_dns)
+    assert g.forward == ("X-Request-Id", "Cookie-Consent") and g.as_dict()["forward"] == ["X-Request-Id", "Cookie-Consent"]
+    assert check("x", table(), no_dns).forward == () and "forward" not in check("x", table(), no_dns).as_dict()
+    for nope in ("X-Request-Id", ["X-A", "x-a"], ["X-A"] * 2, [f"h{i}" for i in range(21)], [5], ["X A"], ["X_A"], [""],
+                 ["Host"], ["Authorization"], ["authorization"], ["Range"], ["Transfer-Encoding"], ["Content-Length"],
+                 ["Connection"], ["Vouch-Reason"], ["Proxy-Authorization"], ["X-Forwarded-For"], ["Accept-Encoding"], ["Cookie"]):
+        bad("forward", forward=nope)
+    bad("forward", header="X-Api-Key: {secret}", forward=["x-api-key"])
+    assert check("x", table(header="X-Api-Key: {secret}", forward=["X-Other"]), no_dns)
 
 
 def test_basic_needs_a_username_and_replaces_header():
@@ -251,6 +285,15 @@ def test_the_hash_follows_what_an_approval_would_allow(movies):
     assert edited("movies.example.com:7878", "movies.example.net:7878") != h
     assert edited("movies#token", "movies#other") != h
     assert edited('match   = ["GET /api/v3/**"]', 'match   = ["GET /api/v3/**"]\nlongest = "once"') != h
+    # Where the key goes, how that is checked, the header it rides in and what the agent may send beside it.
+    assert edited("X-Api-Key: {secret}", "X-Other-Key: {secret}") != h
+    assert edited("X-Api-Key: {secret}", "X-Api-Key: Token {secret}") != h
+    assert edited('header      = "X-Api-Key: {secret}"', 'basic = true\nusername = "svc"') != h
+    assert edited("secret ", 'ca = "/etc/credbroker/ca.pem"\nsecret ') != h
+    assert edited("secret ", 'forward = ["X-Request-Id"]\nsecret ') != h
+    plain = TOML.replace("https://movies.example.com:7878", "http://127.0.0.1:7878").replace("secret ", "allow_plain_http = true\nsecret ")
+    with_flag = parse(plain, no_dns)[0]
+    assert rule_hash(with_flag, read) != rule_hash(dataclasses.replace(with_flag, allow_plain_http=False), read)
     # What an approval of this rule does not turn on leaves it standing.
     assert edited('"Movies"', '"Films"') == h
     assert edited('"research"', '"research", "assistant"') == h
@@ -274,6 +317,7 @@ secret = "op://Agents/Movies/api key"
 basic = true
 username = "svc"
 agents = ["research", "assistant"]
+forward = ["X-Request-Id", "X-Trace"]
 allow_plain_http = true
 
 [[apis.a-1.rules]]
@@ -355,6 +399,21 @@ def test_the_grants_tables_are_added_to_a_database_from_before_them(tmp_path):
     db.close()
     s = Store(tmp_path / "old.db")
     assert s.is_standing("research", "a") and s.api_grants() == []
+
+
+def test_forward_is_added_to_grants_saved_before_it(tmp_path, movies):
+    from credbroker.store import MIGRATIONS
+    db = sqlite3.connect(tmp_path / "old.db", isolation_level=None)
+    db.executescript(f"BEGIN; {MIGRATIONS[0]}; {MIGRATIONS[1]}; PRAGMA user_version = 2; COMMIT;")
+    db.execute("INSERT INTO grants (name, upstream, secret, header, agents) VALUES ('movies', ?, ?, ?, '[\"research\"]')",
+               (movies.upstream, movies.secret, movies.header))
+    for i, r in enumerate(movies.rules):
+        db.execute("INSERT INTO grant_rules VALUES ('movies', ?, ?, ?, ?)", (i, r.name, json.dumps(list(r.match)), r.longest))
+    db.close()
+    s = Store(tmp_path / "old.db")
+    assert s.api_grant("movies") == dataclasses.replace(movies, description=None) and s.api_grant("movies").forward == ()
+    s.save_api_grant(dataclasses.replace(movies, forward=("X-Trace",)), "t")
+    assert Store(tmp_path / "old.db").api_grant("movies").forward == ("X-Trace",)
 
 
 # --- the commands ---

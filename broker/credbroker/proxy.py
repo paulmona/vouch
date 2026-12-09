@@ -24,6 +24,7 @@ import socket
 import ssl
 import struct
 import time
+import unicodedata
 import zlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -32,6 +33,7 @@ from urllib.parse import urlsplit
 import h11
 
 from . import config, grants
+from .approval import _BLANK, _HIDDEN
 from .config import Agent
 from .grants import Grant, PathError, Rule
 from .store import Store
@@ -52,10 +54,14 @@ _PEERCRED = struct.Struct("3i")  # pid, uid, gid
 # Never passed on, either way: they describe one connection, not the message.
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer",
        "transfer-encoding", "upgrade"}
-# From the agent, also dropped: the broker sets these itself, or they would say who is really calling.
-# Range too: an API that echoes the key could otherwise be asked for it a few bytes at a time,
-# each piece too short to recognise.
-NOT_SENT = HOP | {"host", "authorization", "content-length", "accept-encoding", "expect", "forwarded", "via", "range", "if-range"}
+# From the agent, only these are sent on, and whatever its grant adds under `forward`. Everything
+# else is dropped: a list of what to drop could never be complete. Some frameworks let a header
+# change the method or the path after the rule was matched (X-HTTP-Method-Override, X-Original-URL),
+# and Range would let an API that echoes the key be asked for it a few bytes at a time, each piece
+# too short to recognise. Cookie is not here, and a grant cannot add it: a session the agent holds
+# is a second credential the owner never approved.
+SENT = {"accept", "accept-language", "content-type", "user-agent", "if-match", "if-none-match", "if-modified-since",
+        "if-unmodified-since", "idempotency-key"}
 # From the API, also dropped. A session cookie would be a second credential in the agent's hands.
 NOT_RETURNED = HOP | {"set-cookie", "set-cookie2", "content-length"}
 
@@ -85,6 +91,16 @@ class Call:
 async def deny(call: Call) -> str:
     """Until the broker can ask the phone about API calls, every one is refused."""
     return "deny"
+
+
+def _reason(value: str) -> str | None:
+    """The agent's reason as the owner will read it: one line, with nothing that hides or reorders text."""
+    try:
+        value = value.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        pass
+    shown = "".join(c for c in value if c.isspace() or not (unicodedata.category(c) in _HIDDEN or c in _BLANK))
+    return " ".join(shown.split())[:MAX_REASON] or None
 
 
 # --- taking the key out of an answer ---
@@ -361,6 +377,9 @@ def fetch(grant: Grant, addresses: list[str], method: str, target: str, headers:
             raise Refusal(502, "response_refused", "the API's answer has a header the broker cannot read")
         if resp.status < 200:
             raise Refusal(502, "response_refused", "the API tried to switch protocols")
+        if resp.status == 206:
+            # The broker never asks for part of an answer. A piece of the key would be too short to recognise.
+            raise Refusal(502, "response_refused", "the API answered with part of an answer, which the broker does not pass on")
         if (resp.getheader("Content-Type") or "").split(";")[0].strip().lower() == "text/event-stream":
             raise Refusal(502, "response_refused", "the API answered with a stream, which the broker does not pass on")
         if (resp.length or 0) > MAX_BODY:
@@ -418,8 +437,15 @@ class Proxy:
             raise Refusal(403, "not_allowed", str(e)) from None
         if rule is None:
             raise Refusal(403, "not_allowed", "no rule on this API allows that method and path")
+        names = [k.lower() for k, _ in headers]
+        # Some servers read an underscore in a header's name as a hyphen. X_Api_Key would be a second key header to them.
+        if any("_" in k for k in names):
+            raise Refusal(400, "bad_request", "a header name has an underscore, which the broker does not send on")
+        # What the owner is shown must be what the API gets: two of these could be read either way.
+        if names.count("content-type") > 1 or names.count("vouch-reason") > 1:
+            raise Refusal(400, "bad_request", "Content-Type and Vouch-Reason may each be sent once")
         given = {k.lower(): v for k, v in headers}
-        reason = " ".join(given.get("vouch-reason", "").split())[:MAX_REASON] or None
+        reason = _reason(given.get("vouch-reason", ""))
 
         # A grant that cannot work must not put a prompt on the owner's phone.
         if not self.secrets.known(agent.name, grant.secret):
@@ -445,16 +471,28 @@ class Proxy:
                       "and cannot be kept out of answers", grant.name, MIN_SECRET)
             raise Refusal(502, "store_unavailable", "the key for this API cannot be used safely")
 
+        # The owner may have changed the grant while the phone or the key store was being waited on.
+        # What was approved is this rule as it stood, so the call goes only if it still stands.
+        fresh = self.store.api_grant(name)
+        try:
+            again = grants.find_rule(fresh, method, path) if fresh and agent.name in fresh.agents else None
+        except PathError:
+            again = None
+        if again is None or again.name != rule.name or grants.rule_hash(fresh, again) != grants.rule_hash(grant, rule):
+            log.warning("%s: %s: the grant changed while the call waited: refused", agent.name, grant.name)
+            raise Refusal(403, "not_allowed", "this API's grant changed while the call was waiting. Ask again")
+        grant, rule = fresh, again
+
         if grant.basic:
             auth = ("Authorization", "Basic " + base64.b64encode(f"{grant.username}:{secret}".encode()).decode())
         else:
             head, _, text = grant.header.partition(":")
             auth = (head, text.strip().replace("{secret}", secret))
         u = urlsplit(grant.upstream)
-        # Names the agent listed under Connection are its own hop-by-hop headers.
-        drop = NOT_SENT | {auth[0].lower()} | {t.strip().lower() for t in given.get("connection", "").split(",")}
-        out = [(k, v) for k, v in headers
-               if k.lower() not in drop and not k.lower().startswith(("vouch-", "x-forwarded-", "proxy-"))]
+        # Names the agent listed under Connection, in any Connection header, are its own hop-by-hop headers.
+        listed = {t.strip().lower() for k, v in headers if k.lower() == "connection" for t in v.split(",")}
+        send = (SENT | {h.lower() for h in grant.forward}) - listed - {auth[0].lower()}
+        out = [(k, v) for k, v in headers if k.lower() in send]
         out += [("Host", u.netloc), auth, ("Accept-Encoding", "identity"), ("Connection", "close")]
         if body or method in ("POST", "PUT", "PATCH"):
             out.append(("Content-Length", str(len(body))))
@@ -467,6 +505,8 @@ class Proxy:
         if u.scheme == "http" and not (grant.allow_plain_http and grants._private(u.hostname, lambda host: addresses)):
             log.error("%s: plain http to an address that is not private: refused", grant.name)
             raise Refusal(502, "upstream_unreachable", "this API is set to plain http, which is only allowed to a private address")
+        # The target goes on as the agent wrote it, not rebuilt from the segments the rule was matched
+        # on. That is safe only while grants.segments() refuses everything an API could read another way.
         status, got, data = await asyncio.to_thread(self._fetch, grant, addresses, method,
                                                     u.path.rstrip("/") + target, out, body)
 
