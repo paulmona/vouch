@@ -18,7 +18,7 @@ from datetime import datetime
 from urllib.parse import quote, urlsplit
 
 from . import grants, net
-from .admin import Answer, Form, Request, Safe, page, plain, rows, see
+from .admin import Answer, Form, Request, Safe, page, plain, rows, see, table
 from .grantchanges import Dropped
 from .grants import Grant, GrantError
 from .stores import SecretError
@@ -158,29 +158,26 @@ class Pages:
 
     async def home(self, req: Request) -> Answer:
         found = self.a.store.api_grants()
-        table = page('<table><tr><th>API</th><th>Address</th><th>Agents</th><th>Rules</th></tr>{rows}</table>', rows=rows(
-            page('<tr><td><a href="/grants/edit?name={link}"><strong>{name}</strong></a><br><span class="note">{about}</span></td>'
-                 "<td>{upstream}</td><td>{agents}</td><td>{rules}</td></tr>",
-                 link=quote(g.name), name=g.name, about=g.description or "", upstream=g.upstream, agents=", ".join(g.agents),
-                 rules=rows(page('{name} <span class="note">({longest})</span><br>', name=r.name, longest=LONGEST[r.longest].lower())
-                            for r in g.rules))
+        grants_table = table(("API", "Address", "Agents", "Rules"), (
+            (page('<a href="/grants/edit?name={link}"><strong>{name}</strong></a><br><span class="note">{about}</span>',
+                  link=quote(g.name), name=g.name, about=g.description or ""), g.upstream, ", ".join(g.agents),
+             rows(page('{name} <span class="note">({longest})</span><br>', name=r.name, longest=LONGEST[r.longest].lower()) for r in g.rules))
             for g in found)) if found else page('<p class="note">No grants yet.</p>')
         note = {"saved": "Saved.", "removed": "Removed.",
                 "asked": "Not changed yet. Approve the change on your phone."}.get(req.form.one("done"))
         changes = self.a.changes
-        held = page("<h2>Changes that need the phone</h2><table><tr><th>When</th><th>Grant</th><th>Who</th><th>What happened</th></tr>{r}</table>",
-                    r=rows(page("<tr><td>{when}</td><td>{name}<br>{change}</td><td>{who}</td><td>{state}</td></tr>", when=_when(h.asked_at),
-                                name=h.name, change=h.change, who=h.who,
-                                state={"waiting": "Waiting for approval on the phone. Nothing has changed.", "made": "Approved on the phone, and made.",
-                                       "dropped": f"Not made: {h.note}."}[h.state])
-                           for h in reversed(changes.held))) if changes.held else NOTHING
+        held = page("<h2>Changes that need the phone</h2>{t}", t=table(("When", "Grant", "Who", "What happened"), (
+            (_when(h.asked_at), page("{name}<br>{change}", name=h.name, change=h.change), h.who,
+             {"waiting": "Waiting for approval on the phone. Nothing has changed.", "made": "Approved on the phone, and made.",
+              "dropped": f"Not made: {h.note}."}[h.state])
+            for h in reversed(changes.held)))) if changes.held else NOTHING
         policy = page('<p class="note">The phone is told of each change to a grant: {notify} (<code>notify_grant_changes</code>). '
                       "A change takes effect only after it is approved on the phone: {require} (<code>require_phone_for_grant_changes</code>). "
                       "Both are set in the broker's config.toml, under <code>[grants]</code>.</p>",
                       notify="yes" if changes.policy.notify_grant_changes else "no",
                       require="yes" if changes.policy.require_phone_for_grant_changes else "no")
         body = page('<h1>API grants</h1>{note}{table}<p class="actions"><a href="/grants/new"><button type="button">Add a grant</button></a></p>'
-                    "{held}{policy}", note=page('<p class="ok">{n}</p>', n=note) if note else Safe(""), table=table, held=held, policy=policy)
+                    "{held}{policy}", note=page('<p class="ok">{n}</p>', n=note) if note else Safe(""), table=grants_table, held=held, policy=policy)
         # While a change waits, the page asks again by itself, so the answer from the phone shows without a click.
         return Answer(200, self.a.frame("Grants", body, req.session), headers=(("Refresh", "5; url=/"),) if changes.waiting else ())
 
@@ -377,20 +374,16 @@ class Pages:
             return page('<form method="post" action="/approvals/revoke"><input type="hidden" name="csrf" value="{csrf}">{fields}'
                         '<button class="danger">Revoke</button></form>', csrf=req.session.csrf,
                         fields=rows(page('<input type="hidden" name="{k}" value="{v}">', k=k, v=v) for k, v in fields.items()))
-        api = rows(page("<tr><td>{agent}</td><td>{api}</td><td>{rule}</td><td>{kind}</td><td>{since}</td><td>{button}</td></tr>",
-                        agent=a["agent"], api=a["api"], rule=a["rule"], since=_when(a["granted_at"]),
-                        kind=f"until {_when(a['expires_at'])}" if a["kind"] == "timed" else "always",
-                        button=button(kind="api", agent=a["agent"], api=a["api"], rule=a["rule"])) for a in self.a.store.api_approvals())
-        logins = rows(page("<tr><td>{agent}</td><td>{title}</td><td>{since}</td><td>{button}</td></tr>", agent=a["agent"],
-                           title=a["login_title"], since=_when(a["granted_at"]),
-                           button=button(kind="login", agent=a["agent"], login=a["login_id"])) for a in self.a.store.approvals())
+        api = [(a["agent"], a["api"], a["rule"], f"until {_when(a['expires_at'])}" if a["kind"] == "timed" else "always",
+                _when(a["granted_at"]), button(kind="api", agent=a["agent"], api=a["api"], rule=a["rule"]))
+               for a in self.a.store.api_approvals()]
+        logins = [(a["agent"], a["login_title"], _when(a["granted_at"]), button(kind="login", agent=a["agent"], login=a["login_id"]))
+                  for a in self.a.store.approvals()]
         note = "Revoked." if req.form.one("done") == "revoked" else ""
         body = page('<h1>Approvals in force</h1>{note}<h2>API calls</h2>{api}<h2>Sign-ins</h2>{logins}',
                     note=page('<p class="ok">{n}</p>', n=note) if note else Safe(""),
-                    api=page("<table><tr><th>Agent</th><th>API</th><th>Rule</th><th>Allowed</th><th>Since</th><th></th></tr>{r}</table>", r=api)
-                    if api else page('<p class="note">None.</p>'),
-                    logins=page("<table><tr><th>Agent</th><th>Login</th><th>Since</th><th></th></tr>{r}</table>", r=logins)
-                    if logins else page('<p class="note">None.</p>'))
+                    api=table(("Agent", "API", "Rule", "Allowed", "Since", ""), api) if api else page('<p class="note">None.</p>'),
+                    logins=table(("Agent", "Login", "Since", ""), logins) if logins else page('<p class="note">None.</p>'))
         return Answer(200, self.a.frame("Approvals", body, req.session))
 
     async def revoke(self, req: Request) -> Answer:
@@ -408,23 +401,25 @@ class Pages:
 
     async def requests(self, req: Request) -> Answer:
         found = self.a.store.recent_requests(200)
-        table = page("<table><tr><th>When</th><th>Agent</th><th>What</th><th>Answer</th><th>Result</th></tr>{r}</table>", r=rows(
-            page('<tr><td>{when}</td><td>{agent}</td><td>{what}<br><span class="note">{reason}</span></td><td>{decision}</td><td>{result}</td></tr>',
-                 when=_when(r["ts"]), agent=r["agent"], decision=r["decision"] or "", reason=r["reason"] or "",
-                 what=page('{api} / {rule}<br><span class="mono">{method} {path}</span>', api=r["api"], rule=r["rule"], method=r["method"],
-                           path=r["path"]) if r["kind"] == "api_call" else page("Sign in to {site}<br>{title}", site=r["site"], title=r["login_title"] or ""),
-                 result=" ".join(str(x) for x in (r["result"], r["status"]) if x is not None))
+        log_table = table(("When", "Agent", "What", "Answer", "Result"), (
+            (_when(r["ts"]), r["agent"],
+             page('{what}<br><span class="note">{reason}</span>', reason=r["reason"] or "",
+                  what=page('{api} / {rule}<br><span class="mono">{method} {path}</span>', api=r["api"], rule=r["rule"], method=r["method"],
+                            path=r["path"]) if r["kind"] == "api_call"
+                  else page("Sign in to {site}<br>{title}", site=r["site"], title=r["login_title"] or "")),
+             r["decision"] or "", " ".join(str(x) for x in (r["result"], r["status"]) if x is not None))
             for r in found)) if found else page('<p class="note">Nothing yet.</p>')
-        body = page('<h1>Requests</h1><p class="note">The last {n}, newest first. A header or a body is never kept.</p>{table}', n=200, table=table)
+        body = page('<h1>Requests</h1><p class="note">The last {n}, newest first. A header or a body is never kept.</p>{table}', n=200,
+                    table=log_table)
         return Answer(200, self.a.frame("Requests", body, req.session))
 
     async def history(self, req: Request) -> Answer:
         def shown(d: dict | None) -> Safe:
             return page("<pre>{t}</pre>", t=json.dumps(d, indent=1, ensure_ascii=False)) if d else Safe("")
         found = list(reversed(self.a.store.api_grant_changes()))[:200]
-        table = page("<table><tr><th>When</th><th>Who</th><th>Grant</th><th>Before</th><th>After</th></tr>{r}</table>", r=rows(
-            page("<tr><td>{when}</td><td>{who}</td><td>{grant}<br>{change}</td><td>{before}</td><td>{after}</td></tr>", when=_when(c["ts"]),
-                 who=c["actor"], grant=c["grant"], change=c["change"], before=shown(c["before"]), after=shown(c["after"]))
+        changed = table(("When", "Who", "Grant", "Before", "After"), (
+            (_when(c["ts"]), c["actor"], page("{grant}<br>{change}", grant=c["grant"], change=c["change"]), shown(c["before"]), shown(c["after"]))
             for c in found)) if found else page('<p class="note">Nothing yet.</p>')
-        body = page('<h1>Changes to grants</h1><p class="note">Every change, from this page or the command line, newest first.</p>{table}', table=table)
+        body = page('<h1>Changes to grants</h1><p class="note">Every change, from this page or the command line, newest first.</p>{table}',
+                    table=changed)
         return Answer(200, self.a.frame("Changes", body, req.session))

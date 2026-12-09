@@ -90,6 +90,22 @@ button.link { background: none; color: #1f5fd1; padding: 0; text-align: left; }
 .actions { display: flex; gap: 12px; flex-wrap: wrap; margin: 16px 0; } ul.plain { list-style: none; padding: 0; }
 pre { white-space: pre-wrap; background: #fff; border: 1px solid #e3e5e8; padding: 8px 12px; overflow-x: auto; font-size: 13px; margin: 4px 0; }
 td.mono { font: 13px/1.4 ui-monospace, monospace; word-break: break-all; }
+/* A phone: nothing is wider than the screen. The bar wraps, and each row of a table becomes a block
+   with its column's name over each value. There is no script, so this is all done here. */
+@media (max-width: 700px) {
+  td, pre, code, p, li, label, legend, h1 { overflow-wrap: anywhere; }
+  header { flex-wrap: wrap; gap: 4px 20px; padding: 12px 16px; } header strong { width: 100%; margin: 0; }
+  header a, button.plain { padding: 10px 0; } main { margin: 16px auto; padding: 0 16px; }
+  table, tbody, tr, td { display: block; } th { display: none; } table { background: none; }
+  tr { background: #fff; border: 1px solid #e3e5e8; border-radius: 8px; margin: 12px 0; padding: 4px 0; }
+  tr:first-child { display: none; } td { border: 0; padding: 6px 12px; } td:empty { display: none; }
+  td[data-label]::before { content: attr(data-label); display: block; font-size: 12px; text-transform: uppercase;
+                           letter-spacing: .04em; color: #5b6169; }
+  fieldset { padding: 8px 14px 16px; } form.card { margin: 24px auto; padding: 20px; }
+  button { min-height: 44px; } button.plain, button.link { min-height: 0; } button.link { padding: 10px 0; }
+  input[type=text], input[type=password], textarea, select { font-size: 16px; } select { max-width: 100%; min-height: 44px; }
+  fieldset label.pick { padding: 8px 0; } .actions button { flex: 1 1 auto; }
+}
 """
 
 
@@ -100,6 +116,14 @@ class Safe(str):
 def page(template: str, **values) -> Safe:
     """`template` with each value put in escaped, unless it is itself the result of page()."""
     return Safe(template.format(**{k: v if isinstance(v, Safe) else html.escape(str(v), quote=True) for k, v in values.items()}))
+
+
+def table(heads, body) -> Safe:
+    """A table: `heads` names the columns and `body` is each row's cells. Every cell carries its
+    column's name, which is what a narrow screen shows over it (see CSS)."""
+    return page("<table><tr>{heads}</tr>{body}</table>", heads=rows(page("<th>{h}</th>", h=h) for h in heads), body=rows(
+        page("<tr>{cells}</tr>", cells=rows(page('<td data-label="{h}">{c}</td>', h=h, c=c) if h else page("<td>{c}</td>", c=c)
+                                            for h, c in zip(heads, cells, strict=True))) for cells in body))
 
 
 def rows(items) -> Safe:

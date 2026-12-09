@@ -1128,3 +1128,35 @@ def test_a_reference_is_checked_for_its_shape_without_asking_a_store(site):
         with pytest.raises(SecretError) as e:
             keys.shape(bad)
         assert e.value.code == code
+
+
+# --- a phone ---
+
+def test_a_table_names_its_column_in_every_cell():
+    """On a narrow screen a row is shown as a block, and the stylesheet puts the column's name over each value."""
+    t = admin.table(("Agent", "A <b>", ""), [("research", admin.page("<i>{x}</i>", x="a&b"), "x"), ("<script>", "", "")])
+    assert t == ('<table><tr><th>Agent</th><th>A &lt;b&gt;</th><th></th></tr>'
+                 '<tr><td data-label="Agent">research</td><td data-label="A &lt;b&gt;"><i>a&amp;b</i></td><td>x</td></tr>'
+                 '<tr><td data-label="Agent">&lt;script&gt;</td><td data-label="A &lt;b&gt;"></td><td></td></tr></table>')
+    with pytest.raises(ValueError):
+        admin.table(("one",), [("a", "b")])  # a row that does not fit its columns is a mistake, not a page
+
+
+def test_every_page_is_laid_out_for_a_phone(site):
+    css = admin.CSS
+    narrow = css[css.index("@media (max-width: 700px)"):]
+    for rule in ("header { flex-wrap: wrap;", "table, tbody, tr, td { display: block; }", "td[data-label]::before { content: attr(data-label);",
+                 "button { min-height: 44px; }", "font-size: 16px;"):
+        assert rule in narrow and rule not in css[:css.index("@media")], rule  # and a wide screen is as it was
+    site.sign_in()
+    site.store.save_api_grant(MOVIES, "test")
+    site.store.allow_api("research", "movies", MOVIES.rules[0].name, grants.rule_hash(MOVIES, MOVIES.rules[0]), "always", None, "r1")
+    site.store.grant("research", "login1", "Example")
+    site.store.start_api_request("r1", "research", "radarr.example.com", "why", "movies", "read", "GET", "/api")
+    for path, tables in (("/", 1), ("/approvals", 2), ("/log", 1), ("/history", 1)):
+        text = site.get(path).text
+        assert 'name="viewport" content="width=device-width, initial-scale=1"' in text and text.count("<table>") == tables, path
+        cells = re.findall(r"<td( data-label=\"[^\"]+\")?>", text)
+        # Every cell says which column it is in. Only the Revoke button, whose column has no name, does not.
+        assert cells and cells.count("") == text.count('<button class="danger">Revoke</button>') == (2 if path == "/approvals" else 0), path
+    assert "<script" not in site.get("/").text and "script-src" not in dict(admin.HEADERS)["Content-Security-Policy"]  # still no script
