@@ -105,7 +105,24 @@ Two things to guard on your machine:
   "Known limits".
 
 The daily leak check looks for a password that has ended up in an agent's files
-anyway, and says where.
+anyway, and says where. It looks the same way for the key of every API grant.
+
+### API approvals
+
+The broker also makes API calls for an agent, adding a key the agent never has
+([guide](docs/api-approvals.md)). What that is meant to guarantee:
+
+- **The key is never given to the agent.** The agent's request carries no key.
+  The broker adds it, and removes it from the API's answer, in the body and the
+  headers, plain and in the common encodings, before the agent sees either.
+- **Only the calls you granted.** A call goes to the grant's own address, and
+  only if one of the grant's rules covers its method and path.
+- **No call without you.** Each call needs your answer on the phone, or an
+  approval you gave there for that agent and that rule, which ends when the
+  rule or its grant changes. Agents can't grant themselves one.
+
+What it does not protect is under "Known limits": the five entries that start
+"API approvals".
 
 ## Known limits
 
@@ -129,6 +146,48 @@ anyway, and says where.
   logins you would accept it knowing, and use a password that is unique to
   each site. Give each agent its own vault. Use "Always allow" only for logins
   of low value. If an agent misbehaves, change the passwords in its vault.
+
+- **API approvals: an approved call returns whatever the API returns.** The
+  broker removes one thing from an answer: the key of the grant the call was
+  made under. Anything else comes back as the API sent it. That can be another
+  secret (many APIs have a settings or users endpoint that lists keys,
+  passwords or tokens for other services) or a fresh credential (an endpoint
+  that issues a token, a session cookie or a new key). A credential the agent
+  gets that way is the agent's to use directly, with no approval. Write rules
+  that cover only the paths the agent needs, keep `**` away from settings and
+  account paths, and read the path on your phone before you approve.
+
+- **API approvals: an approved write can make the API leak its own key.** A
+  call that changes the API's settings can turn on a webhook or a notification
+  that sends the key somewhere, turn off authentication, or add a second key
+  the agent then knows. The broker sees one request at a time and cannot tell
+  what a write will lead to. Give a write rule "once", so each is asked for,
+  and keep settings paths out of write rules altogether.
+
+- **API approvals: whoever can sign in to the admin page can point a grant at
+  another server.** A grant says where the key is sent. Change the address to a
+  server of your own and the next approved call delivers the key there. The
+  page has one password and no second factor. It listens on `127.0.0.1` unless
+  you say otherwise, and an agent on the machine can reach that address, so the
+  password is all that stands between an agent and the page. What limits this:
+  every change sends a notice to your phones (`notify_grant_changes`, on by
+  default) saying where the key now goes, and with
+  `require_phone_for_grant_changes = true` no change takes effect until you
+  approve it on a phone. Neither setting can be changed from the page. Root can
+  also change a grant with `credbroker grant`, which sends the same notice.
+
+- **API approvals: plain HTTP sends the key unencrypted.** A grant may use
+  `http://` only for a private or loopback address and only with
+  `allow_plain_http`. The key then crosses that network in the clear on every
+  call, and anything on the path can read it or answer in the API's place. An
+  agent whose machine is on that network may be able to listen. Use `https://`
+  wherever the API offers it; `ca` takes a certificate of your own.
+
+- **API approvals: root can read the broker's memory.** The broker holds a key
+  in memory while it makes a call and for a short time after. Root, and
+  anything running as the `credbroker` user, can read it there, as they can
+  read the tokens that fetch it. This is the same limit as for sign-ins: the
+  broker protects a key from the agents, not from the machine's administrator.
 
 - **"Approve once" approves one sign-in, not one task.** The agent's browser
   keeps its profile, so after one approval the agent stays signed in to that

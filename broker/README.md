@@ -186,7 +186,8 @@ does not ask Vouch.
 ## Admin page
 
 API grants (which agent may call which API, with which key, on which paths) are
-managed in a browser. The broker serves the page itself, to this machine only:
+managed in a browser. [`docs/api-approvals.md`](../docs/api-approvals.md) walks
+through one from start to finish. The broker serves the page itself, to this machine only:
 
     sudo credbroker admin set-password          # once; asks for the password twice
     ssh -L 8377:127.0.0.1:8377 <this machine>   # from your own computer
@@ -279,8 +280,10 @@ of up to ten minutes, from the systemd timer `credbroker-leakcheck.timer`. If
 the machine was off at that time, it runs at the next boot. It runs as root,
 read-only, because it has to read every agent's home. It searches the files listed under
 `[leakcheck]` in the config file, and the broker's journal, for any password or
-security answer the agents can use. For each place it finds one, it logs an
-error that names the login and the file, never the value, and it exits 3 if
+security answer the agents can use, and for the key of every API grant, read
+from whichever store the grant names (1Password or Vault). For each place it
+finds one, it logs an error that names the login or the grant and the file,
+never the value, and it exits 3 if
 everything was checked. It alerts the owner's phones
 through Vouch: a notification, and in the app the list of logins and files. If
 MQTT is on, it then also publishes one event; if that fails, the alert has
@@ -295,7 +298,7 @@ between the places it looks, so one agent's files cannot use up another's (given
 `roots` below a folder an agent can write). If
 one place runs out of time, has been replaced by a symbolic link or stops the
 check with an error, if `roots` matches no folder at all, if 1Password does not
-hand over one of the logins, if the broker's journal cannot be read to its end
+hand over one of the logins, if a grant's key or the grants themselves cannot be read, if the broker's journal cannot be read to its end
 (`journalctl` fails, or is not done in two minutes), or if the check
 crashes, it exits 1, the unit shows as
 failed, and your phone gets an alert naming what was not checked. Unless the
@@ -327,9 +330,10 @@ its path, then the number of the rest.
 
 ### Test the leak check
 
-`credbroker-leakcheck --canary` plants a fake secret first, to prove that the
-check finds it and that the alert reaches your phone. It sends a real alert,
-labelled "TEST canary (not a real login)". Set `canary_file` under
+`credbroker-leakcheck --canary` plants two fake secrets first, a password and
+an API key, to prove that the check finds both and that the alert reaches your
+phone. It sends a real alert, with the two places labelled "TEST canary (not a
+real login)" and "TEST canary (not a real grant)". Set `canary_file` under
 `[leakcheck]` in the config file (the example has a suggested path), then run
 it as root, by hand:
 

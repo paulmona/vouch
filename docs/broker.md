@@ -205,11 +205,13 @@ phone.
 
 Once a day `credbroker-leakcheck` searches the agents' files (by default
 `/home/*/.claude` and the broker's own data) and the broker's journal for any
-password or security answer the agents can use. If one turns up, something put
+password or security answer the agents can use, and for the key of every
+[API grant](api-approvals.md). If one turns up, something put
 a secret where the agent can read it. The check alerts your phone through
 Vouch, and logs which login and which file, never the value. If the check
 itself fails or cannot finish, your phone gets an alert saying so, and the unit
-shows as failed. That includes a login 1Password would not hand over that day
+shows as failed. That includes a login 1Password would not hand over that day,
+or an API key its store would not
 (it was not looked for) and a broker journal that could not be read to its
 end. A run that systemd has to kill (for its time or its memory limit) shows
 as failed too, and a second unit, `credbroker-leakcheck-failed.service`, then
@@ -222,7 +224,7 @@ systemctl status credbroker-leakcheck          # the last run
 journalctl -u credbroker-leakcheck -n 20
 ```
 
-To see it work, plant a fake secret: set `canary_file` under `[leakcheck]` in
+To see it work, plant a fake password and a fake API key: set `canary_file` under `[leakcheck]` in
 the config, then run `sudo credbroker-leakcheck --canary`. Your phone gets an
 alert labelled "TEST canary", and the app's Alerts list shows where it was
 found.

@@ -100,7 +100,7 @@ not enabled), or compile the app yourself and enable push via Firebase.
 | `broker/` | The credential broker and its MCP server (Python). |
 | `browser/` | Chrome for each agent, and the guard on its DevTools port. |
 | `api/` | The contracts: app to server (`openapi.yaml`) and agent to server (`broker.yaml`). |
-| `docs/` | Guides: [building the app](docs/building-the-app.md), [the broker and 1Password](docs/broker.md), [connecting an agent](docs/agent-api.md), [Cloudflare Access](docs/cloudflare-access.md). |
+| `docs/` | Guides: [building the app](docs/building-the-app.md), [the broker and 1Password](docs/broker.md), [API approvals](docs/api-approvals.md), [connecting an agent](docs/agent-api.md), [Cloudflare Access](docs/cloudflare-access.md). |
 | `examples/` | A one-file client for the approval socket, and instructions to give an agent that signs in through the broker. |
 
 ## Status

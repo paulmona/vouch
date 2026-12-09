@@ -7,6 +7,7 @@ import secrets
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from .grants import NAME, Grant, GrantError, check, rule_hash
 
@@ -141,7 +142,13 @@ class Stale(Exception):
 
 
 class Store:
-    def __init__(self, path: Path | str):
+    def __init__(self, path: Path | str, readonly: bool = False):
+        """`readonly`: for a reader that is not the broker and may not write where the database is.
+        The file is opened as it is: never created, never brought up to date."""
+        if readonly:
+            self._db = sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, isolation_level=None)
+            self._db.row_factory = sqlite3.Row
+            return
         self._db = sqlite3.connect(str(path), isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
