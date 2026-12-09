@@ -103,6 +103,7 @@ class Call:
     reason: str | None
     content_type: str | None
     body: bytes = field(repr=False)
+    request_id: str = ""  # the broker's own name for this call, in its request log and on Vouch
 
 
 async def deny(call: Call) -> str:
@@ -511,11 +512,13 @@ class Proxy:
     _pool: ThreadPoolExecutor | None = None
 
     def __init__(self, agents: dict[int, Agent], store: Store, secrets: Secrets,
-                 approve: Callable[[Call], Awaitable[str]] = deny, lookup=grants.lookup, fetch=fetch, clock=time.monotonic):
+                 approve: Callable[[Call], Awaitable[str]] = deny, lookup=grants.lookup, fetch=fetch, clock=time.monotonic,
+                 finished: Callable[[Call, int | None, str | None], None] | None = None):
         self.agents = agents
         self.store = store
         self.secrets = secrets
         self.approve = approve
+        self._finished = finished or (lambda call, status, code: None)  # told what became of each call that was allowed
         self._lookup = lookup
         self._fetch = fetch
         self._clock = clock
@@ -560,7 +563,7 @@ class Proxy:
     async def call(self, agent: Agent, m: _Matched, headers: list[tuple[str, str]],
                    body: bytes) -> tuple[int, list[tuple[str, bytes]], bytes, str]:
         """One matched call for `agent`. Returns status, headers, body and the rule's name, or raises Refusal."""
-        grant, rule, method, path, name = m.grant, m.rule, m.method, m.path, m.name
+        grant, rule, method, path = m.grant, m.rule, m.method, m.path
 
         # Before the key store is asked anything: a count of this agent's calls in the last minute.
         now = self._clock()
@@ -580,11 +583,27 @@ class Proxy:
             # The code only. The text is a store's, and a store from another package could put anything in it.
             log.error("%s: %s: the key cannot be read: %s", agent.name, grant.name, e.code)
             raise Refusal(502, "store_unavailable", "the key for this API cannot be read right now") from None
-        decision = await self.approve(Call(agent.name, grant, rule, method, path, m.query, m.reason, m.content_type, body))
+        asked = Call(agent.name, grant, rule, method, path, m.query, m.reason, m.content_type, body, os.urandom(8).hex())
+        decision = await self.approve(asked)
         if decision == "timeout":
             raise Refusal(504, "timeout", "nobody answered in time")
         if decision not in ("once", "timed", "always", "standing"):
             raise Refusal(403, "denied", "your owner did not approve this call")
+        try:
+            status, back, data = await self._allowed(agent, m, headers, body)
+        except Refusal as r:
+            self._finished(asked, None, r.code)
+            raise
+        except asyncio.CancelledError:
+            self._finished(asked, None, "cancelled")
+            raise
+        self._finished(asked, status, None)
+        return status, back, data, rule.name
+
+    async def _allowed(self, agent: Agent, m: _Matched, headers: list[tuple[str, str]],
+                       body: bytes) -> tuple[int, list[tuple[str, bytes]], bytes]:
+        """The call itself, once it is approved."""
+        grant, rule, method, path, name = m.grant, m.rule, m.method, m.path, m.name
         try:
             secret = await self.secrets.resolve(agent.name, grant.secret)
         except SecretError as e:
@@ -653,8 +672,7 @@ class Proxy:
             return status, back, found.scrub(data)
         # One agent cannot take every thread: its calls beyond a few wait their turn.
         async with self._fetching.setdefault(agent.name, asyncio.Semaphore(MAX_FETCHES)):
-            status, back, data = await self._in_pool(work)
-        return status, back, data, rule.name
+            return await self._in_pool(work)
 
     # --- HTTP on the socket ---
 

@@ -41,7 +41,7 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"null")
         if self.path == "/v1/approvals":
             s.created.append(body)
-            return self._send(s.create_status, {"request_id": body["request_id"], "state": "pending"})
+            return self._send(s.create_status, getattr(s, "create_body", None) or {"request_id": body["request_id"], "state": "pending"})
         if self.path == "/v1/alerts":
             s.alerts.append(body)
             return self._send(getattr(s, "alert_status", 202), {"alert_id": body["alert_id"]})
@@ -52,7 +52,8 @@ class Handler(BaseHTTPRequestHandler):
         s = self.server
         s.waits.append(self.path)
         state = "pending" if len(s.waits) <= s.polls else s.final
-        self._send(200, {"request_id": self.path.split("/")[3].split("?")[0], "state": state})
+        self._send(200, {"request_id": self.path.split("/")[3].split("?")[0], "state": state,
+                         "decided_at": None if state == "pending" else getattr(s, "decided_at", "2026-12-08T17:00:00.000Z")})
 
 
 @pytest.fixture
@@ -87,6 +88,50 @@ def test_request_carries_no_username_or_reason(vouch):
     left = datetime.fromisoformat(c["expires_at"]) - datetime.now(UTC)
     assert 290 < left.total_seconds() <= 300
     assert P.username not in json.dumps(c) and P.reason not in json.dumps(c)
+
+
+CARD = {"title": "Read movie", "api_name": "movies", "api_description": None, "rule_name": "read", "rule_matches": ["GET /api/**"],
+        "method": "GET", "path": "/api/movie", "query": None, "reason": None, "body_rows": [], "body_rows_truncated": False, "raw": None}
+
+
+def test_an_api_call_is_asked_about_with_its_card(vouch):
+    srv, a = vouch(final="timed")
+    d = asyncio.run(a.ask_api("ab12cd34ef56ab12", "research", "radarr.lan", "timed", CARD))
+    assert (d.decision, d.decided_at) == ("timed", "2026-12-08T17:00:00.000Z")
+    (c,) = srv.created
+    assert set(c) == {"request_id", "kind", "agent", "site", "longest", "api_call", "expires_at"}
+    assert (c["kind"], c["agent"], c["site"], c["longest"], c["api_call"]) == ("api_call", "Research", "radarr.lan", "timed", CARD)
+    assert 290 < (datetime.fromisoformat(c["expires_at"]) - datetime.now(UTC)).total_seconds() <= 300
+
+
+@pytest.mark.parametrize("longest,final,becomes", [
+    ("once", "once", "once"), ("once", "timed", "timeout"), ("once", "always", "timeout"),
+    ("timed", "once", "once"), ("timed", "timed", "timed"), ("timed", "always", "timeout"),
+    ("always", "once", "once"), ("always", "timed", "timed"), ("always", "always", "always"),
+    ("always", "deny", "deny"), ("once", "timeout", "timeout"), ("always", "cancelled", "timeout"), ("always", "standing", "timeout"),
+    ("always", "yes", "timeout"), ("always", None, "timeout"),
+])
+def test_an_answer_beyond_what_the_rule_offers_is_never_a_yes(vouch, longest, final, becomes):
+    """Vouch refuses such an answer itself. The broker does not rely on that."""
+    _, a = vouch(final=final, polls=0)
+    assert asyncio.run(a.ask_api("ab12cd34ef56ab12", "research", "radarr.lan", longest, CARD)).decision == becomes
+
+
+def test_a_sign_in_is_never_answered_timed(vouch):
+    _, a = vouch(final="timed", polls=0)
+    assert asyncio.run(a.ask(P)).decision == "timeout"
+
+
+def test_why_vouch_refused_is_kept(vouch):
+    srv, a = vouch(create_status=409)
+    srv.create_body = {"code": "no_capable_device", "message": "no phone can show this"}
+    with pytest.raises(ApprovalError) as e:
+        asyncio.run(a.ask_api("ab12cd34ef56ab12", "research", "radarr.lan", "once", CARD))
+    assert e.value.code == "no_capable_device"
+    srv.create_body = {"code": ["not", "text"]}
+    with pytest.raises(ApprovalError) as e:
+        asyncio.run(a.ask_api("ab12cd34ef56ab12", "research", "radarr.lan", "once", CARD))
+    assert e.value.code is None
 
 
 def test_cancelled_elsewhere_is_never_a_yes(vouch):
