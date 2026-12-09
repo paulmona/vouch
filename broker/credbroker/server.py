@@ -83,7 +83,7 @@ class Broker:
         self.ops = {"whoami": self.whoami, "logins": self.logins, "sign_in": self.sign_in,
                     "begin_sign_in": self.begin_sign_in, "fill_field": self.fill_field,
                     "end_sign_in": self.end_sign_in,
-                    "approvals": self.list_approvals, "revoke": self.revoke}
+                    "approvals": self.list_approvals, "revoke": self.revoke, "apis": self.apis}
         self.assisted = Assisted()
         self._busy: dict[str, asyncio.Lock] = {}
 
@@ -312,6 +312,19 @@ class Broker:
             self.store.revoke(target, a["login_id"], by=agent.name)
         log.info("%s revoked %s's standing approval for %r", agent.name, target, title)
         return {"ok": True, "revoked": len(hits)}
+
+    async def apis(self, agent: Agent, req: dict) -> dict:
+        """The APIs this agent has a grant for: what it may ask for, and what its owner has already
+        allowed. Never where the key is kept, how it is sent, or the address it is sent to."""
+        allowed = {(a["api"], a["rule"]): a for a in self.store.api_approvals(agent.name)}
+
+        def rule(g, r) -> dict:
+            a = allowed.get((g.name, r.name))
+            return {"name": r.name, "calls": list(r.match), "longest": r.longest,
+                    "approval": {"kind": a["kind"], "until": a["expires_at"]} if a else None}
+        return {"ok": True, "socket": config.API_SOCKET_PATH, "port": agent.api_port,
+                "apis": [{"name": g.name, "description": g.description, "rules": [rule(g, r) for r in g.rules]}
+                         for g in self.store.api_grants() if agent.name in g.agents]}
 
     async def whoami(self, agent: Agent, req: dict) -> dict:
         return {"ok": True, "agent": agent.name, "admin": agent.admin}

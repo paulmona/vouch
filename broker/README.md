@@ -113,9 +113,16 @@ Agents use the `credbroker-mcp` MCP server, a thin client of the broker:
   automatic fill cannot cope with. The agent drives the page. The broker only
   types the secrets, into fields of the right type, on the matching site.
 - `logins`: titles and websites of the logins in the agent's vault.
-- `approvals`: the agent's standing approvals ("always allow").
-- `revoke_my_approval`: ends one of the agent's own standing approvals. Agents
-  can give access up; only the owner's phone can grant it.
+- `apis`: the APIs the agent has a grant for: each rule's calls, and whether
+  the owner has already allowed it. No key, no key reference and no address.
+- `api_call`: one call to one of those APIs. It goes down the same socket a
+  script uses, so the grant, the approval, the limits and the removal of the
+  key from the answer are the same. A long answer is cut to 100,000 bytes;
+  scripts should call the socket or the agent's port themselves.
+- `approvals`: the agent's standing approvals ("always allow"), for logins
+  and for API rules.
+- `revoke_my_approval`: ends one of the agent's own approvals, for a login or
+  an API rule. Agents can give access up; only the owner's phone can grant it.
 
 ## How a caller is identified
 

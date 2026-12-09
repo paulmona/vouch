@@ -452,8 +452,10 @@ def test_nothing_on_the_command_line_or_the_socket_grants(tmp_path, api):
     """An approval comes from the phone and nowhere else."""
     env = setup(tmp_path, api, "deny")
     b = broker(env)
-    assert sorted(b.ops) == ["approvals", "begin_sign_in", "end_sign_in", "fill_field", "logins", "revoke", "sign_in", "whoami"]
+    # `apis` (API 11) only lists: it is given the same requests below and grants nothing either.
+    assert sorted(b.ops) == ["apis", "approvals", "begin_sign_in", "end_sign_in", "fill_field", "logins", "revoke", "sign_in", "whoami"]
     for req in ({"api": "movies", "rule": "read", "kind": "always"}, {"api": "movies", "rule": "read", "grant": True}):
+        asyncio.run(b.ops["apis"](ASSISTANT, req))
         asyncio.run(b.ops["approvals"](ASSISTANT, req))
         asyncio.run(b.ops["revoke"](ASSISTANT, req))
     assert env.store._q("SELECT * FROM api_approvals") == []
