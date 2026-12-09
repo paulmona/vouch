@@ -23,10 +23,12 @@ import re
 import socket
 import ssl
 import struct
+import threading
 import time
 import unicodedata
 import zlib
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -46,9 +48,20 @@ MAX_BODY = 10 * 1024 * 1024  # each way. A longer answer cannot be searched for 
 MAX_HEAD = 64 * 1024
 MAX_REASON = 200
 MIN_SECRET = 8  # a shorter key cannot be told from ordinary text in an answer
-READ_TIMEOUT = 30
+READ_TIMEOUT = 30  # one wait for the API, or for the agent, to send something
 CONNECT_TIMEOUT = 10
-UPSTREAM_TIMEOUT = 120  # the whole call. An answer that has not ended by then is treated as a stream
+# The whole call to the API, from the first connection to the last byte of the answer, however slowly
+# it trickles in. An answer that has not ended by then is treated as a stream.
+UPSTREAM_TIMEOUT = 120
+HEAD_TIMEOUT = 30  # for the agent to send its request line and headers, in all
+BODY_TIMEOUT = 60  # and then its body
+WRITE_TIMEOUT = 30  # for the agent to take the answer
+# How much one agent, and all of them, may have open at once. Each connection can hold a body in
+# memory and each call to an API holds a thread, so neither is left to the caller.
+MAX_CONNECTIONS = 32
+MAX_PER_AGENT = 8
+MAX_FETCHES = 4  # calls to an API in flight for one agent
+WORKERS = 16
 _PEERCRED = struct.Struct("3i")  # pid, uid, gid
 
 # Never passed on, either way: they describe one connection, not the message.
@@ -136,10 +149,23 @@ def _plain(escape: bytes) -> int:
 
 class _Unslashed:
     """An answer with the backslash taken off each escaped piece of punctuation."""
+    STEP = 1 << 20
 
     def __init__(self, below: bytes):
         self._below, self._at = below, None
-        self.data = _SLASHED.sub(rb"\1", below) if b"\\" in below else below
+        if b"\\" not in below:
+            self.data = below
+            return
+        # A megabyte at a time. One pass over ten would keep every other thread, the event loop
+        # among them, waiting until it was done.
+        parts, at = [], 0
+        while at < len(below):
+            cut = min(len(below), at + self.STEP)
+            while cut < len(below) and below[cut - 1] == 0x5c:
+                cut += 1  # never between a backslash and what it escapes
+            parts.append(_SLASHED.sub(rb"\1", below[at:cut]))
+            at = cut
+        self.data = b"".join(parts)
 
     def below(self, start: int, end: int) -> tuple[int, int]:
         if self._at is None:  # worked out only if the key turns up at this level or under it
@@ -306,21 +332,46 @@ def _hex(digits: str) -> str:
 class _Connection(http.client.HTTPConnection):
     """Connects to the addresses the broker looked up and checked, not to whatever the name says a moment later."""
 
-    def __init__(self, host: str, port: int, addresses: list[str], context: ssl.SSLContext | None):
+    def __init__(self, host: str, port: int, addresses: list[str], context: ssl.SSLContext | None, end: float):
         super().__init__(host, port, timeout=CONNECT_TIMEOUT)
-        self._addresses, self._context = addresses, context
+        self._addresses, self._context, self._end = addresses, context, end
+        self._raw: socket.socket | None = None
+        self.late = False
 
     def connect(self) -> None:
         last: OSError = OSError("no address")
         for ip in self._addresses:
+            left = self._end - time.monotonic()
+            if left <= 0 or self.late:
+                raise TimeoutError
             try:
-                sock = socket.create_connection((ip, self.port), self.timeout)
+                sock = socket.create_connection((ip, self.port), min(CONNECT_TIMEOUT, left))
                 break
             except OSError as e:
                 last = e
         else:
             raise last
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host) if self._context else sock
+        sock.settimeout(READ_TIMEOUT)
+        if self._context:
+            # The handshake is a step of its own so that cut() can end it: it needs the socket first.
+            sock = self._context.wrap_socket(sock, server_hostname=self.host, do_handshake_on_connect=False)
+        self._raw = sock
+        if self.late:
+            sock.close()
+            raise TimeoutError
+        if self._context:
+            sock.do_handshake()
+        self.sock = sock
+
+    def cut(self) -> None:
+        """Run from another thread when the call has had its time. Whatever this connection is waiting
+        on, a handshake, a header a byte at a time, a body, ends now."""
+        self.late = True
+        if self._raw:
+            try:
+                socket.socket.shutdown(self._raw, socket.SHUT_RDWR)  # the connection under TLS, not a TLS goodbye
+            except OSError:
+                pass
 
 
 def _inflate(body: bytes, encoding: str) -> bytes:
@@ -360,16 +411,20 @@ def fetch(grant: Grant, addresses: list[str], method: str, target: str, headers:
     """One request to the API, on its own connection. Redirects are returned, never followed."""
     u = urlsplit(grant.upstream)
     end = clock() + UPSTREAM_TIMEOUT
-    conn = None
+    conn = watch = resp = None
     try:
         # With a ca, only that file is trusted. There is no way to turn the check off.
         context = ssl.create_default_context(cafile=grant.ca) if u.scheme == "https" else None
-        conn = _Connection(u.hostname, u.port or (443 if context else 80), addresses, context)
+        conn = _Connection(u.hostname, u.port or (443 if context else 80), addresses, context, time.monotonic() + UPSTREAM_TIMEOUT)
+        # Each wait on the API has its own limit, but an API that sends a byte now and then would
+        # never reach it. This ends the call at its time whatever it is waiting on.
+        watch = threading.Timer(UPSTREAM_TIMEOUT, conn.cut)
+        watch.daemon = True
+        watch.start()
         conn.putrequest(method, target, skip_host=True, skip_accept_encoding=True)
         for name, value in headers:
             conn.putheader(name, value)
         conn.endheaders(body or None)
-        conn.sock.settimeout(READ_TIMEOUT)
         resp = conn.getresponse()
         # A header line the parser could not read ends the headers early for it, and the rest, a
         # Content-Encoding among them, would go unseen.
@@ -390,8 +445,10 @@ def fetch(grant: Grant, addresses: list[str], method: str, target: str, headers:
             got += chunk
             if len(got) > MAX_BODY:
                 raise Refusal(502, "response_refused", "the API's answer is larger than the broker passes on")
-            if clock() > end:
+            if clock() > end or conn.late:
                 raise Refusal(502, "response_refused", "the API's answer did not end; streams are not passed on")
+        if conn.late:
+            raise TimeoutError
         if declared is not None and len(got) != declared:
             raise http.client.IncompleteRead(b"")
         return resp.status, resp.getheaders(), _inflate(bytes(got), resp.getheader("Content-Encoding") or "")
@@ -401,15 +458,47 @@ def fetch(grant: Grant, addresses: list[str], method: str, target: str, headers:
         # http.client refuses a header or a path with a line break in it. Its message can quote the value.
         raise Refusal(400, "bad_request", "a header or the path has a character that cannot be sent") from None
     except (OSError, http.client.HTTPException) as e:
+        if conn and conn.late and resp:
+            raise Refusal(502, "response_refused", "the API's answer did not end; streams are not passed on") from None
+        if conn and conn.late:
+            raise Refusal(502, "upstream_unreachable", "the API did not answer in time") from None
         raise Refusal(502, "upstream_unreachable", f"the API did not answer properly ({type(e).__name__})") from None
     finally:
+        if watch:
+            watch.cancel()
         if conn:
             conn.close()
 
 
 # --- the proxy ---
 
+@dataclass(frozen=True)
+class _Matched:
+    """A request that a rule covers, before its body has been read."""
+    name: str
+    grant: Grant
+    rule: Rule
+    method: str
+    target: str
+    path: str
+    query: str | None
+    reason: str | None
+    content_type: str | None
+
+
+def _answer(status: int, code: str, message: str) -> bytes:
+    """A refusal written out whole, for a caller whose request is not going to be read."""
+    body = json.dumps({"error": code, "message": message}).encode()
+    reason = {403: "Forbidden", 429: "Too Many Requests"}[status]
+    return (f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nVouch-Error: {code}\r\n"
+            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
+
+
 class Proxy:
+    # Calls to APIs, the lookups before them and the search of their answers run here, apart from the
+    # threads the rest of the broker waits on (its browser, the web-login poll). Shared by every Proxy.
+    _pool: ThreadPoolExecutor | None = None
+
     def __init__(self, agents: dict[int, Agent], store: Store, secrets: Secrets,
                  approve: Callable[[Call], Awaitable[str]] = deny, lookup=grants.lookup, fetch=fetch):
         self.agents = agents
@@ -418,10 +507,17 @@ class Proxy:
         self.approve = approve
         self._lookup = lookup
         self._fetch = fetch
+        self._open: dict[int, int] = {}  # connections, by unix user
+        self._fetching: dict[str, asyncio.Semaphore] = {}
 
-    async def call(self, agent: Agent, name: str, method: str, target: str, headers: list[tuple[str, str]],
-                   body: bytes) -> tuple[int, list[tuple[str, bytes]], bytes, str]:
-        """One call for `agent`. Returns status, headers, body and the rule's name, or raises Refusal."""
+    def _in_pool(self, fn, *args):
+        if Proxy._pool is None:
+            Proxy._pool = ThreadPoolExecutor(WORKERS, thread_name_prefix="credbroker-api")
+        return asyncio.get_running_loop().run_in_executor(Proxy._pool, fn, *args)
+
+    def match(self, agent: Agent, name: str, method: str, target: str, headers: list[tuple[str, str]]) -> _Matched:
+        """The grant and the rule for a request, from its first line and headers alone, or Refusal.
+        Nothing here waits, reads a key or asks anyone, so it is done before the body is read."""
         grant = self.store.api_grant(name) if grants.NAME.fullmatch(name) else None
         if grant is None or agent.name not in grant.agents:
             raise Refusal(403, "no_grant", "no such API, or you are not on it")
@@ -445,7 +541,13 @@ class Proxy:
         if names.count("content-type") > 1 or names.count("vouch-reason") > 1:
             raise Refusal(400, "bad_request", "Content-Type and Vouch-Reason may each be sent once")
         given = {k.lower(): v for k, v in headers}
-        reason = _reason(given.get("vouch-reason", ""))
+        return _Matched(name, grant, rule, method, target, path, query or None, _reason(given.get("vouch-reason", "")),
+                        given.get("content-type"))
+
+    async def call(self, agent: Agent, m: _Matched, headers: list[tuple[str, str]],
+                   body: bytes) -> tuple[int, list[tuple[str, bytes]], bytes, str]:
+        """One matched call for `agent`. Returns status, headers, body and the rule's name, or raises Refusal."""
+        grant, rule, method, path, name = m.grant, m.rule, m.method, m.path, m.name
 
         # A grant that cannot work must not put a prompt on the owner's phone.
         if not self.secrets.known(agent.name, grant.secret):
@@ -454,8 +556,7 @@ class Proxy:
             except SecretError as e:
                 log.error("%s: %s: the key cannot be read: %s", agent.name, grant.name, e)
                 raise Refusal(502, "store_unavailable", "the key for this API cannot be read right now") from None
-        decision = await self.approve(Call(agent.name, grant, rule, method, path, query or None, reason,
-                                           given.get("content-type"), body))
+        decision = await self.approve(Call(agent.name, grant, rule, method, path, m.query, m.reason, m.content_type, body))
         if decision == "timeout":
             raise Refusal(504, "timeout", "nobody answered in time")
         if decision not in ("once", "timed", "always", "standing"):
@@ -498,87 +599,152 @@ class Proxy:
             out.append(("Content-Length", str(len(body))))
 
         try:
-            addresses = await asyncio.to_thread(self._lookup, u.hostname) if not grants._is_ip(u.hostname) else [u.hostname]
-        except OSError:
+            addresses = ([u.hostname] if grants._is_ip(u.hostname)
+                         else await asyncio.wait_for(self._in_pool(self._lookup, u.hostname), CONNECT_TIMEOUT))
+        except (OSError, TimeoutError):
             raise Refusal(502, "upstream_unreachable", "the API's address could not be found") from None
         # Checked when the grant was saved, and again now: a name can be pointed somewhere else since.
         if u.scheme == "http" and not (grant.allow_plain_http and grants._private(u.hostname, lambda host: addresses)):
             log.error("%s: plain http to an address that is not private: refused", grant.name)
             raise Refusal(502, "upstream_unreachable", "this API is set to plain http, which is only allowed to a private address")
-        # The target goes on as the agent wrote it, not rebuilt from the segments the rule was matched
-        # on. That is safe only while grants.segments() refuses everything an API could read another way.
-        status, got, data = await asyncio.to_thread(self._fetch, grant, addresses, method,
-                                                    u.path.rstrip("/") + target, out, body)
-
-        found, in_name = Finder(secret, (auth[1],)), Finder(secret, (auth[1],), anycase=True)
-        listed = {t.strip().lower() for k, v in got if k.lower() == "connection" for t in v.split(",")}
-        back = []
-        for k, v in got:
-            low = k.lower()
-            if low in NOT_RETURNED or low in listed or low.startswith("vouch-") or low == "content-encoding":
-                continue
-            # A folded header arrives with its line break still in it. It is not passed on.
-            if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", k) or re.search(r"[\x00-\x08\x0a-\x1f\x7f]", v):
-                continue
-            if in_name.spans(k.encode()):
-                continue  # the key as a header's name. Names do not keep their case, so it is looked for in any
-            back.append((k, found.scrub(v.encode("latin-1", "replace"))))
-        return status, back, found.scrub(data), rule.name
+        def work() -> tuple[int, list[tuple[str, bytes]], bytes]:
+            # The target goes on as the agent wrote it, not rebuilt from the segments the rule was matched
+            # on. That is safe only while grants.segments() refuses everything an API could read another way.
+            status, got, data = self._fetch(grant, addresses, method, u.path.rstrip("/") + m.target, out, body)
+            # The search runs here too, not on the event loop: an answer can be megabytes.
+            found, in_name = Finder(secret, (auth[1],)), Finder(secret, (auth[1],), anycase=True)
+            listed = {t.strip().lower() for k, v in got if k.lower() == "connection" for t in v.split(",")}
+            back = []
+            for k, v in got:
+                low = k.lower()
+                if low in NOT_RETURNED or low in listed or low.startswith("vouch-") or low == "content-encoding":
+                    continue
+                # A folded header arrives with its line break still in it. It is not passed on.
+                if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", k) or re.search(r"[\x00-\x08\x0a-\x1f\x7f]", v):
+                    continue
+                if in_name.spans(k.encode()):
+                    continue  # the key as a header's name. Names do not keep their case, so it is looked for in any
+                back.append((k, found.scrub(v.encode("latin-1", "replace"))))
+            return status, back, found.scrub(data)
+        # One agent cannot take every thread: its calls beyond a few wait their turn.
+        async with self._fetching.setdefault(agent.name, asyncio.Semaphore(MAX_FETCHES)):
+            status, back, data = await self._in_pool(work)
+        return status, back, data, rule.name
 
     # --- HTTP on the socket ---
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        conn = h11.Connection(h11.SERVER, max_incomplete_event_size=MAX_HEAD)
-        agent, line, head_only = None, "?", False
+        sock = writer.get_extra_info("socket")
+        _, uid, _ = _PEERCRED.unpack(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _PEERCRED.size))
+        agent = self.agents.get(uid)
+        # Who is calling is known before a byte is read, so nothing is read for a stranger, or for an
+        # agent that already has its share of connections open.
+        if agent is None:
+            log.warning("api refused: uid %d is not a broker agent", uid)
+            return await self._turn_away(reader, writer, _answer(403, "no_grant", "you are not one of the broker's agents"))
+        if sum(self._open.values()) >= MAX_CONNECTIONS or self._open.get(uid, 0) >= MAX_PER_AGENT:
+            log.warning("%s api refused: too many connections open", agent.name)
+            return await self._turn_away(reader, writer, _answer(429, "busy", "too many calls at once. Finish some, then ask again"))
+        self._open[uid] = self._open.get(uid, 0) + 1
         try:
-            sock = writer.get_extra_info("socket")
-            _, uid, _ = _PEERCRED.unpack(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _PEERCRED.size))
-            agent = self.agents.get(uid)
-            try:
-                request, body = await self._read(conn, reader, writer)
-                if agent is None:
-                    log.warning("api refused: uid %d is not a broker agent", uid)
-                    raise Refusal(403, "no_grant", "you are not one of the broker's agents")
-                method, target = request.method.decode("ascii"), request.target.decode("ascii", "replace")
-                head_only = method == "HEAD"
-                headers = [(k.decode("ascii"), v.decode("latin-1")) for k, v in request.headers]
-                name = next((v for k, v in headers if k == "host"), "").rsplit(":", 1)[0].lower()
-                line = f"{name[:63]} {method[:10]} {target.partition('?')[0][:200]!r}"
-                status, back, data, rule = await self.call(agent, name, method, target, headers, body)
-                log.info("%s api %s -> %d (rule %r)", agent.name, line, status, rule)
-            except (ConnectionError, TimeoutError):
-                raise
-            except Refusal as r:
-                log.info("%s api %s -> refused: %s", agent.name if agent else "?", line, r.code)
-                status, data = r.status, json.dumps({"error": r.code, "message": str(r)}).encode()
-                back = [("Content-Type", "application/json"), ("Vouch-Error", r.code)]
-            except Exception as e:  # noqa: BLE001 - the caller is always answered, and never with what went wrong inside
-                log.error("%s api %s: internal error: %s", agent.name if agent else "?", line, type(e).__name__)
-                status, data = 500, b'{"error": "internal", "message": "the broker failed"}'
-                back = [("Content-Type", "application/json"), ("Vouch-Error", "internal")]
-            out = [*back, ("Content-Length", str(len(data))), ("Connection", "close")]
-            try:
-                wire = conn.send(h11.Response(status_code=status, headers=out))
-            except h11.LocalProtocolError:
-                conn = h11.Connection(h11.SERVER)
-                conn.receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-                conn.next_event()
-                data = b'{"error": "response_refused", "message": "the API sent a header the broker will not pass on"}'
-                wire = conn.send(h11.Response(status_code=502, headers=[
-                    ("Content-Type", "application/json"), ("Vouch-Error", "response_refused"),
-                    ("Content-Length", str(len(data))), ("Connection", "close")]))
-            writer.write(wire)
-            if not head_only:
-                writer.write(conn.send(h11.Data(data=data)))
-            writer.write(conn.send(h11.EndOfMessage()))
-            await writer.drain()
+            await self._one(agent, reader, writer)
         except (ConnectionError, TimeoutError, h11.ProtocolError, OSError):
+            writer.transport.abort()  # gone, or not reading: nothing more is kept for it
+        finally:
+            self._open[uid] -= 1
+            if not self._open[uid]:
+                del self._open[uid]
+            writer.close()
+
+    async def _turn_away(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, answer: bytes) -> None:
+        try:
+            writer.write(answer)
+            await asyncio.wait_for(writer.drain(), 5)
+            await self._discard(reader)
+        except (ConnectionError, TimeoutError, OSError):
             pass
         finally:
             writer.close()
 
-    async def _read(self, conn: h11.Connection, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        request, body, raw = None, bytearray(), bytearray()
+    @staticmethod
+    async def _discard(reader: asyncio.StreamReader) -> None:
+        """Closing on a request that is still arriving can lose the caller the answer it was just sent.
+        What it sends in the next moment is taken and dropped, for a second at most."""
+        end, left = time.monotonic() + 1, MAX_BODY
+        try:
+            while left > 0 and time.monotonic() < end:
+                data = await asyncio.wait_for(reader.read(65536), 0.2)
+                if not data:
+                    return
+                left -= len(data)
+        except TimeoutError:
+            pass
+
+    async def _one(self, agent: Agent, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        conn = h11.Connection(h11.SERVER, max_incomplete_event_size=MAX_HEAD)
+        line, head_only, unread = "?", False, False
+        try:
+            request = await self._head(conn, reader)
+            method, target = request.method.decode("ascii"), request.target.decode("ascii", "replace")
+            head_only = method == "HEAD"
+            headers = [(k.decode("ascii"), v.decode("latin-1")) for k, v in request.headers]
+            name = next((v for k, v in headers if k == "host"), "").rsplit(":", 1)[0].lower()
+            line = f"{name[:63]} {method[:10]} {target.partition('?')[0][:200]!r}"
+            # The grant and the rule first: a request no rule allows does not get its body read.
+            unread = any(k == "transfer-encoding" or k == "content-length" and v.strip() != "0" for k, v in headers)
+            matched = self.match(agent, name, method, target, headers)
+            body = await self._body(conn, reader, writer)
+            unread = False
+            status, back, data, rule = await self._while_there(reader, self.call(agent, matched, headers, body))
+            log.info("%s api %s -> %d (rule %r)", agent.name, line, status, rule)
+        except (ConnectionError, TimeoutError):
+            raise
+        except Refusal as r:
+            log.info("%s api %s -> refused: %s", agent.name, line, r.code)
+            status, data = r.status, json.dumps({"error": r.code, "message": str(r)}).encode()
+            back = [("Content-Type", "application/json"), ("Vouch-Error", r.code)]
+        except Exception as e:  # noqa: BLE001 - the caller is always answered, and never with what went wrong inside
+            log.error("%s api %s: internal error: %s", agent.name, line, type(e).__name__)
+            status, data = 500, b'{"error": "internal", "message": "the broker failed"}'
+            back = [("Content-Type", "application/json"), ("Vouch-Error", "internal")]
+        out = [*back, ("Content-Length", str(len(data))), ("Connection", "close")]
+        try:
+            wire = conn.send(h11.Response(status_code=status, headers=out))
+        except h11.LocalProtocolError:
+            conn = h11.Connection(h11.SERVER)
+            conn.receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            conn.next_event()
+            data = b'{"error": "response_refused", "message": "the API sent a header the broker will not pass on"}'
+            wire = conn.send(h11.Response(status_code=502, headers=[
+                ("Content-Type", "application/json"), ("Vouch-Error", "response_refused"),
+                ("Content-Length", str(len(data))), ("Connection", "close")]))
+        writer.write(wire)
+        if not head_only:
+            writer.write(conn.send(h11.Data(data=data)))
+        writer.write(conn.send(h11.EndOfMessage()))
+        # An agent that asks and never reads would otherwise keep the answer in memory for good.
+        await asyncio.wait_for(writer.drain(), WRITE_TIMEOUT)
+        if unread:  # refused with its body still on the way
+            await self._discard(reader)
+
+    async def _while_there(self, reader: asyncio.StreamReader, call):
+        """`call`, given up if the agent hangs up first: nobody is left to hand the answer to, and a
+        prompt it left on the owner's phone is withdrawn (when the approver handles being cancelled)."""
+        task, gone = asyncio.ensure_future(call), asyncio.ensure_future(reader.read(1))
+        try:
+            await asyncio.wait({task, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if not task.done() and gone.result() == b"":
+                task.cancel()
+                await asyncio.wait({task})
+                raise ConnectionError
+            return await task
+        finally:
+            gone.cancel()
+            if not task.done():
+                task.cancel()
+
+    async def _head(self, conn: h11.Connection, reader: asyncio.StreamReader) -> h11.Request:
+        raw, end = bytearray(), time.monotonic() + HEAD_TIMEOUT
         bad = Refusal(400, "bad_request", "that is not an HTTP request the broker accepts")
         while True:
             try:
@@ -586,27 +752,47 @@ class Proxy:
             except h11.RemoteProtocolError:
                 raise bad from None
             if event is h11.NEED_DATA:
-                if conn.they_are_waiting_for_100_continue:
-                    writer.write(conn.send(h11.InformationalResponse(status_code=100, headers=[])))
-                data = await asyncio.wait_for(reader.read(65536), READ_TIMEOUT)
-                if request is None:
-                    raw += data
+                # One limit for the whole of it: a byte every few seconds must not keep the connection for good.
+                data = await asyncio.wait_for(reader.read(65536), max(0.001, min(READ_TIMEOUT, end - time.monotonic())))
+                raw += data
                 conn.receive_data(data)
             elif isinstance(event, h11.Request):
-                request = event
                 # Stricter than the parser: nothing that two readers could frame or split differently.
                 head = bytes(raw).split(b"\r\n\r\n")[0]
-                names = [k for k, _ in request.headers]
+                names = [k for k, _ in event.headers]
                 if (len(head) > MAX_HEAD or re.search(rb"\r\n[ \t]", head) or b"\n" in head.replace(b"\r\n", b"")
                         or (b"content-length" in names and b"transfer-encoding" in names)):
                     raise bad
+                if any(k == b"content-length" and int(v) > MAX_BODY for k, v in event.headers):
+                    raise Refusal(413, "request_too_large", "the body is larger than the broker passes on")
+                return event
+            else:  # the caller closed before a whole request arrived
+                raise ConnectionError
+
+    async def _body(self, conn: h11.Connection, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bytes:
+        body, pieces, end = bytearray(), 0, time.monotonic() + BODY_TIMEOUT
+        while True:
+            try:
+                event = conn.next_event()
+            except h11.RemoteProtocolError:
+                raise Refusal(400, "bad_request", "that is not an HTTP request the broker accepts") from None
+            if event is h11.NEED_DATA:
+                if conn.they_are_waiting_for_100_continue:
+                    writer.write(conn.send(h11.InformationalResponse(status_code=100, headers=[])))
+                conn.receive_data(await asyncio.wait_for(reader.read(65536), max(0.001, min(READ_TIMEOUT, end - time.monotonic()))))
             elif isinstance(event, h11.Data):
                 body += event.data
+                pieces += 1
                 if len(body) > MAX_BODY:
                     raise Refusal(413, "request_too_large", "the body is larger than the broker passes on")
+                # Each chunk costs time to take apart whatever its size. A body cut into tiny ones is not read.
+                if pieces > 1024 + len(body) // 512:
+                    raise Refusal(400, "bad_request", "the body is cut into too many small chunks")
+                if not pieces % 64:
+                    await asyncio.sleep(0)  # the rest of the broker runs on this loop too
             elif isinstance(event, h11.EndOfMessage):
-                return request, bytes(body)
-            else:  # the caller closed before a whole request arrived
+                return bytes(body)
+            else:
                 raise ConnectionError
 
     async def serve(self, path: str, group: str | None = config.SOCKET_GROUP) -> asyncio.AbstractServer:

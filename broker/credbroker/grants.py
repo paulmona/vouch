@@ -52,6 +52,7 @@ SEGMENT = re.compile(r"[A-Za-z0-9._~!$&'()+,=:@-]+")
 MAX_FORWARD = 20
 MAX_RULES = MAX_MATCHES = MAX_AGENTS = 20
 MAX_PATH = 2048
+MAX_SEGMENTS = 64
 
 
 class GrantError(ValueError):
@@ -130,6 +131,8 @@ def segments(path: str) -> tuple[bytes, ...]:
         raise PathError("the path has a character that is not allowed")
     out = []
     parts = path[1:].split("/")
+    if len(parts) > MAX_SEGMENTS:
+        raise PathError("the path has too many parts")
     for i, raw in enumerate(parts):
         if re.search(r"%(?![0-9A-Fa-f]{2})", raw):
             raise PathError("the path has a bad % escape")
@@ -166,16 +169,29 @@ def _pattern(text: str) -> tuple[str, tuple[str, ...]]:
 
 
 def _fits(pattern: tuple[str, ...], path: tuple[bytes, ...]) -> bool:
-    if not pattern:
-        return not path
-    head, rest = pattern[0], pattern[1:]
-    if head == "**":
-        return any(_fits(rest, path[i:]) for i in range(len(path) + 1))
-    if not path:
-        return False
-    if head == "*":
-        return path[0] != b"" and _fits(rest, path[1:])
-    return head.encode() == path[0] and _fits(rest, path[1:])
+    """One pass over the path, keeping every place in the pattern it could be at. Trying each way
+    a ** could be spent, one after another, takes time that doubles with each ** in the pattern."""
+    def spread(at: set[int]) -> set[int]:
+        for i in sorted(at):  # a ** may stand for nothing
+            while i < len(pattern) and pattern[i] == "**":
+                i += 1
+                at.add(i)
+        return at
+    at = spread({0})
+    for seg in path:
+        after = set()
+        for i in at:
+            if i == len(pattern):
+                continue
+            head = pattern[i]
+            if head == "**":
+                after.add(i)
+            elif seg != b"" if head == "*" else head.encode() == seg:
+                after.add(i + 1)
+        if not after:
+            return False
+        at = spread(after)
+    return len(pattern) in at
 
 
 def find_rule(grant: Grant, method: str, path: str) -> Rule | None:
