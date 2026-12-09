@@ -93,6 +93,9 @@ def load(path: Path = CONFIG_FILE) -> Config:
         except KeyError:
             log.warning("agents.%s: no such user on this host, skipped", name)
             continue
+        if uid in agents:
+            # The broker knows a caller by its uid alone. Two names for one would each get the other's grants.
+            raise ValueError(f"{path}: agents.{name} and agents.{agents[uid].name} are the same unix user (uid {uid})")
         agents[uid] = Agent(name=name, uid=uid, **a)
     lc = _checked(path, "leakcheck", table.get("leakcheck", {}), LEAKCHECK_FIELDS)
     if "roots" in lc:

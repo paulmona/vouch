@@ -7,8 +7,10 @@ import socket
 from collections.abc import Callable, Iterable
 
 # Where a key may travel unencrypted, if the owner says so: this machine and the private ranges.
-PRIVATE = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
-                                             "::1/128", "fc00::/7", "fe80::/10")]
+# Not link-local (169.254.0.0/16, fe80::/10): that is where a cloud's metadata service answers,
+# at 169.254.169.254, and nothing an owner runs an API on.
+PRIVATE = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                             "::1/128", "fc00::/7")]
 
 
 def private(host: str, resolve: Callable[[str], Iterable[str]]) -> bool:

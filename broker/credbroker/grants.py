@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 import tomllib
 import unicodedata
 from collections.abc import Callable, Iterable
@@ -263,6 +265,34 @@ def _upstream(value, allow_plain_http: bool, resolve) -> str:
             raise GrantError("plain http:// is only allowed to a private or loopback address, even with allow_plain_http")
     del port  # read above so a bad port is refused here
     return value.rstrip("/") if u.path == "/" else value
+
+
+def untrusted_file(path: str, owners: set[int]) -> str | None:
+    """Why a ca file cannot be trusted, or None. Whoever can write it, or rename something over it,
+    chooses which API the key is sent to: so the file, and every directory on the way to it, must
+    belong to one of `owners` and be writable by nobody else. `owners` always includes root."""
+    owners = owners | {0}
+    if not path.startswith("/") or os.path.realpath(path) != os.path.normpath(path):
+        return "it must be a full path with no symbolic link in it"
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return "it is not a file"
+        if st.st_uid not in owners or st.st_mode & 0o022:
+            return "it must belong to root or the broker's user and be writable by nobody else"
+        at, child = os.path.dirname(path), st
+        while True:
+            st = os.stat(at)
+            # A sticky directory (like /tmp) is safe to pass through when what we enter next is ours:
+            # nobody else can rename or remove it.
+            sticky = st.st_mode & stat.S_ISVTX and st.st_uid == 0 and child.st_uid in owners
+            if st.st_uid not in owners or (st.st_mode & 0o022 and not sticky):
+                return f"the directory {at} must belong to root or the broker's user and be writable by nobody else"
+            if at == "/":
+                return None
+            at, child = os.path.dirname(at), st
+    except OSError as e:
+        return f"it cannot be read ({type(e).__name__})"
 
 
 def _auth(d: dict) -> tuple[str | None, bool, str | None]:

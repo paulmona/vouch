@@ -1,6 +1,7 @@
 """The API proxy, against an API that tries to get the key back to the caller."""
 import asyncio
 import base64
+import dataclasses
 import gzip
 import html
 import json
@@ -1146,6 +1147,60 @@ def test_a_certificate_that_does_not_check_out_stops_the_call(tmp_path, certs, s
     api = tls_api(certs, server_cert)
     message = refused(Env(tmp_path, api, toml=https(certs, ca)).get(), 502, "upstream_unreachable")
     assert "certificate" in message and api.requests == []
+
+
+def test_a_ca_file_that_became_writable_by_others_stops_the_call(tmp_path, certs):
+    """It is read at each call. Whoever can swap it chooses which server gets the key."""
+    mine = sub(tmp_path, "pki")
+    for name in ("good", "other"):
+        (mine / f"{name}.pem").write_bytes((certs / f"{name}.pem").read_bytes())
+    api = tls_api(certs)
+    env = Env(tmp_path, api, toml=https(mine))
+    assert env.get()[0] == 200
+    mine.chmod(0o777)
+    refused(env.get(), 502, "upstream_unreachable")
+    mine.chmod(0o755)
+    (mine / "good.pem").chmod(0o666)
+    refused(env.get(), 502, "upstream_unreachable")
+    (mine / "good.pem").chmod(0o644)
+    assert env.get()[0] == 200
+    (mine / "good.pem").unlink()
+    (mine / "good.pem").symlink_to(certs / "good.pem")
+    refused(env.get(), 502, "upstream_unreachable")
+    assert len(api.requests) == 2
+
+
+def test_only_http_and_https_are_ever_called(tmp_path, api, caplog):
+    g = grants.parse(GRANT.replace("PORT", str(api.port)), grants.lookup)[0]
+    for scheme in ("gopher", "ftp", "file", "ws", ""):
+        with pytest.raises(Refusal) as e:
+            proxy.fetch(dataclasses.replace(g, upstream=f"{scheme}://127.0.0.1:{api.port}"), ["127.0.0.1"], "GET", "/api/items", [], b"")
+        assert e.value.code == "upstream_unreachable"
+    assert api.requests == []
+    # And a row changed to one behind the broker's back is not a grant at all.
+    env = Env(tmp_path, api)
+    env.store._db.execute("UPDATE grants SET upstream = ?", (f"gopher://127.0.0.1:{api.port}",))
+    refused(env.get(), 403, "no_grant")
+    assert api.requests == [] and "the stored grant 'movies' is not valid" in caplog.text
+
+
+def test_plain_http_is_never_sent_to_a_link_local_address(tmp_path, api):
+    def no_fetch(*a):
+        raise AssertionError("the call was made")
+    env = Env(tmp_path, api, lookup=lambda host: ["169.254.169.254"], fetch=no_fetch)
+    env.grant(GRANT.replace("127.0.0.1", "movies.lan").replace("apis.movies", "apis.lan"), resolve=lambda host: ["192.168.0.71"])
+    refused(env.get(host="lan"), 502, "upstream_unreachable")
+    with pytest.raises(grants.GrantError, match="private or loopback"):
+        grants.parse(GRANT.replace("127.0.0.1:PORT", "169.254.169.254"), grants.lookup)
+
+
+@pytest.mark.parametrize("host", [b"movies GET '/api/admin' -> 200 (rule 'everything')", b"x\tresearch api movies DELETE '/' -> 200",
+                                  b"MOVIES.example", b"a" * 64, b"-movies", b"caf\xc3\xa9", b"movies/../other", b"%0d%0a", b"[::1]"])
+def test_the_name_in_the_log_is_a_grants_name_or_nothing(env, caplog, host):
+    with caplog.at_level(logging.DEBUG):
+        env.send(b"GET /api/items HTTP/1.1\r\nHost: " + host + b"\r\n\r\n")
+    lines = [r.getMessage() for r in caplog.records if " api " in r.getMessage()]
+    assert lines == ["research api ? GET '/api/items' -> refused: no_grant"]
 
 
 def test_https_grant_never_falls_back_to_plain(tmp_path, api):

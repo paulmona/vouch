@@ -206,6 +206,12 @@ def test_upstream_may_have_a_base_path_and_loses_a_bare_slash():
     ("http://[::ffff:10.1.2.3]", None, True),
     ("http://[::ffff:8.8.8.8]", None, False),
     ("http://100.64.0.1", None, False),
+    ("http://169.254.169.254", None, False),   # link-local: where a cloud's metadata service answers
+    ("http://169.254.0.1:8080", None, False),
+    ("http://[fe80::1]", None, False),
+    ("http://[::ffff:169.254.169.254]", None, False),
+    ("http://metadata.lan", ["169.254.169.254"], False),
+    ("http://movies.lan", ["192.168.0.71", "169.254.169.254"], False),
     ("http://movies.lan:7878", ["192.168.0.71"], True),
     ("http://movies.lan:7878", ["fd12:3456::1", "172.16.5.5"], True),
     ("http://movies.lan:7878", ["192.168.0.71", "203.0.113.9"], False),  # every address must be private
@@ -396,6 +402,88 @@ def store(tmp_path):
     return Store(tmp_path / "b.db")
 
 
+def tamper(tmp_path, sql, *args):
+    db = sqlite3.connect(tmp_path / "b.db", isolation_level=None)
+    db.execute(sql, args)
+    db.close()
+
+
+@pytest.mark.parametrize("sql,arg", [
+    ("UPDATE grants SET upstream = ?", "gopher://127.0.0.1:70"),
+    ("UPDATE grants SET upstream = ?", "HTTP://movies.example.com"),
+    ("UPDATE grants SET upstream = ?", "ftp://movies.example.com"),
+    ("UPDATE grants SET upstream = ?", "http://movies.example.com"),          # plain http without the flag
+    ("UPDATE grants SET upstream = ?", "https://user:pw@movies.example.com"),
+    ("UPDATE grants SET upstream = ?", "https://movies.example.com/a/../b"),
+    ("UPDATE grants SET header = ?", "Host: {secret}"),
+    ("UPDATE grants SET header = ?", "X-Api-Key: {secret}\r\nX-Other: 1"),
+    ("UPDATE grants SET header = ?", "X-Api-Key: no key in it"),
+    ("UPDATE grants SET secret = ?", "not a reference"),
+    ("UPDATE grants SET agents = ?", '["Research"]'),
+    ("UPDATE grants SET agents = ?", "not json"),
+    ("UPDATE grants SET agents = ?", '"research"'),
+    ("UPDATE grants SET forward = ?", '["Host"]'),
+    ("UPDATE grants SET ca = ?", "relative/ca.pem"),
+    ("UPDATE grants SET description = ?", "hidden\u202etext"),
+    ("UPDATE grant_rules SET match = ? WHERE position = 0", '["GET /api/..;/admin"]'),
+    ("UPDATE grant_rules SET match = ? WHERE position = 0", '["FETCH /api"]'),
+    ("UPDATE grant_rules SET match = ? WHERE position = 0", "[]"),
+    ("DELETE FROM grant_rules WHERE ? != ''", "every rule"),
+])
+def test_a_stored_grant_is_checked_again_each_time_it_is_read(store, tmp_path, movies, caplog, sql, arg):
+    """The database is a file. A row is not trusted because it is there."""
+    other = dataclasses.replace(movies, name="other")
+    store.save_api_grant(other, "t")
+    store.save_api_grant(movies, "t")
+    db = sqlite3.connect(tmp_path / "b.db", isolation_level=None)
+    db.execute("PRAGMA ignore_check_constraints = 1")
+    db.execute(sql + (" AND grant_name = 'movies'" if "grant_rules" in sql else " WHERE name = 'movies'"), (arg,))
+    db.close()
+    assert store.api_grant("movies") is None and store.api_grants() == [other] and store.api_grant("other") == other
+    assert "the stored grant 'movies' is not valid" in caplog.text
+
+
+def test_a_grant_and_its_rules_are_read_in_one_statement(store, movies):
+    store.save_api_grant(movies, "t")
+    store.save_api_grant(dataclasses.replace(movies, name="other"), "t")
+    asked, real = [], store._q
+    store._q = lambda sql, args=(): asked.append(sql) or real(sql, args)
+    assert store.api_grant("movies") == movies and len(asked) == 1
+    assert [g.name for g in store.api_grants()] == ["movies", "other"] and len(asked) == 2
+
+
+def test_a_ca_file_someone_else_could_write_is_not_trusted(tmp_path):
+    me = {os.geteuid()}
+    ca = tmp_path / "pki" / "ca.pem"
+    ca.parent.mkdir()
+    ca.write_text("-----BEGIN CERTIFICATE-----\n")
+    ca.chmod(0o644)
+    assert grants.untrusted_file(str(ca), me) is None
+    assert "belong to root or the broker" in grants.untrusted_file(str(ca), {12345})  # another user's file
+    for mode in (0o664, 0o646, 0o666):
+        ca.chmod(mode)
+        assert "writable by nobody else" in grants.untrusted_file(str(ca), me)
+    ca.chmod(0o600)
+    for mode in (0o775, 0o757, 0o777):
+        ca.parent.chmod(mode)
+        assert f"the directory {ca.parent}" in grants.untrusted_file(str(ca), me)
+    ca.parent.chmod(0o1777)  # sticky, but not root's: whoever owns it can still rename the file away
+    assert grants.untrusted_file(str(ca), {12345}) is not None
+    ca.parent.chmod(0o755)
+    tmp_path.chmod(0o777)
+    assert f"the directory {tmp_path}" in grants.untrusted_file(str(ca), me)
+    tmp_path.chmod(0o755)
+    link = tmp_path / "link.pem"
+    link.symlink_to(ca)
+    assert "symbolic link" in grants.untrusted_file(str(link), me)
+    (tmp_path / "pki2").symlink_to(ca.parent)
+    assert "symbolic link" in grants.untrusted_file(str(tmp_path / "pki2" / "ca.pem"), me)
+    assert "not a file" in grants.untrusted_file(str(ca.parent), me)
+    assert "cannot be read" in grants.untrusted_file(str(tmp_path / "nope.pem"), me)
+    assert "full path" in grants.untrusted_file("ca.pem", me)
+    assert grants.untrusted_file(str(ca), me) is None
+
+
 def test_grants_are_stored_with_every_change(store):
     a1, movies = parse(EVERY_FIELD, no_dns)
     assert store.save_api_grant(movies, "root (command line)") == "added"
@@ -521,6 +609,13 @@ def test_nothing_is_saved_when_the_key_cannot_be_read(store, tmp_path):
         with pytest.raises(Refused, match="no ca file that can be read"):
             cli(store, "add", "-", stdin=TOML.replace("secret ", f'ca = "{ca}"\nsecret '))
     assert store.api_grants() == [] and store.api_grant_changes() == []
+    ca.chmod(0o666)
+    with pytest.raises(Refused, match="cannot be trusted: it must belong to root or the broker's user and be writable by nobody else"):
+        cli(store, "add", "-", stdin=TOML.replace("secret ", f'ca = "{ca}"\nsecret '))
+    ca.chmod(0o644)
+    assert cli(store, "add", "-", stdin=TOML.replace("secret ", f'ca = "{ca}"\nsecret ')) == ["movies: added"]
+    store.remove_api_grant("movies", "t")
+    store._db.execute("DELETE FROM grant_changes")
 
     def never():
         raise AssertionError("the stores were opened")
@@ -558,6 +653,26 @@ def test_who_made_the_change(monkeypatch):
     assert grantcli.actor({}) == f"{me} (command line)"
     assert grantcli.actor({"SUDO_USER": "paul"}) == "paul (sudo, command line)"
     assert grantcli.actor({"SUDO_USER": me}) == f"{me} (command line)"
+    # It is only what the environment says, and it lands in a tab-separated history.
+    assert grantcli.actor({"SUDO_USER": "paul\tmovies\tremoved\troot\n2026"}) == "paulmoviesremovedroot2026 (sudo, command line)"
+    assert grantcli.actor({"SUDO_USER": "pa\x1b[31mul\u202e\u200b \r"}) == "pa[31mul (sudo, command line)"
+    assert grantcli.actor({"SUDO_USER": "\t\n"}) == f"{me} (command line)"
+    assert len(grantcli.actor({"SUDO_USER": "x" * 500})) == 64 + len(" (sudo, command line)")
+
+
+def test_two_names_for_one_unix_user_are_refused(tmp_path, monkeypatch):
+    """A caller is known by its uid alone. With two names for it, each would get the other's grants."""
+    import pwd
+    from types import SimpleNamespace
+
+    from credbroker import config
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid={"research": 1001, "alias": 1001, "other": 1002}[name]))
+    f = tmp_path / "c.toml"
+    f.write_text("[agents.research]\n[agents.other]\n[agents.alias]\n")
+    with pytest.raises(ValueError, match="agents.alias and agents.research are the same unix user"):
+        config.load(f)
+    f.write_text("[agents.research]\n[agents.other]\n")
+    assert sorted(a.name for a in config.load(f).agents.values()) == ["other", "research"]
 
 
 def test_credbroker_grant_reaches_these_commands(monkeypatch, tmp_path, capsys):
