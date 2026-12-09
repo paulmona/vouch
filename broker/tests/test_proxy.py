@@ -6,10 +6,12 @@ import html
 import json
 import logging
 import os
+import re
 import socket
 import ssl
 import subprocess
 import threading
+import time
 import zlib
 from urllib.parse import quote
 
@@ -17,13 +19,13 @@ import pytest
 
 from credbroker import grants, proxy
 from credbroker.config import Agent
-from credbroker.proxy import REDACTED, Proxy, forms, scrub
+from credbroker.proxy import REDACTED, Finder, Proxy, Refusal
 from credbroker.store import Store
 from credbroker.stores import SecretError, Secrets
 
 ME = os.getuid()
-# Has the characters that change under URL, JSON and base64 encoding.
-KEY = 'the value "no answer" may hold/+&= 42'
+# Has the characters that change under URL, JSON, HTML and base64 encoding.
+KEY = 'the value "no answer" can\'t hold/+&=<?> 42?'
 GONE = REDACTED.decode()
 
 
@@ -65,7 +67,7 @@ class Api:
                 body += conn.recv(65536)
             self.requests.append(head + b"\r\n\r\n" + body)
             out = self.answer(self.requests[-1])
-            for part in (out if isinstance(out, list) else [out]):
+            for part in ([out] if isinstance(out, bytes) else out):
                 conn.sendall(part)
         except OSError:
             pass
@@ -357,6 +359,17 @@ def test_a_key_that_cannot_be_kept_out_of_answers_is_not_used(env, api, value):
     assert api.requests == []
 
 
+@pytest.mark.parametrize("value", [KEY + " ", " " + KEY, KEY + "\u00a0"])
+def test_a_key_with_a_space_at_either_end_is_not_used(tmp_path, value):
+    """The API would trim it, and the key it echoed would not be the text that was sent."""
+    api = Api(lambda req: ok(next(l for l in req.split(b"\r\n") if l.startswith(b"X-Api-Key")).split(b":")[1].strip()))
+    env = Env(tmp_path, api)
+    env.keys.value = value
+    result = env.get()
+    refused(result, 502, "store_unavailable")
+    assert api.requests == [] and KEY.encode() not in anywhere(*result)
+
+
 def test_the_store_is_checked_once_then_trusted_for_a_minute(env, api):
     for _ in range(3):
         assert env.get()[0] == 200
@@ -390,7 +403,7 @@ def encodings(value: str):
     yield "url, slashes kept", quote(raw).encode()
     yield "form", quote(raw, safe="").replace("%20", "+").encode()
     yield "json", json.dumps({"k": value}).encode()
-    yield "json in json", json.dumps({"k": value})[1:-1].encode()
+    yield "json in json", json.dumps(json.dumps({"k": value})).encode()
     yield "url twice", quote(quote(raw, safe=""), safe="").encode()
     yield "html", html.escape(value).encode()
     yield "hex", raw.hex().encode()
@@ -402,6 +415,58 @@ def encodings(value: str):
     for lead in (b"X-Api-Key: ", b"a", b"ab", b"abc", b'{"headers": {"x-api-key": "'):
         for tail in (b"", b"\r\n", b'"}}', b"zz"):
             yield f"base64 inside {lead!r}...{tail!r}", base64.b64encode(lead + raw + tail)
+
+
+def test_the_test_key_changes_under_each_encoding():
+    raw = KEY.encode()
+    assert base64.b64encode(raw) != base64.urlsafe_b64encode(raw) and all(c in KEY for c in "/+='\"&< ")
+
+
+def dialects(value: str):
+    """How other stacks write the same text. Each is the key and nothing else, so the answer can be checked whole."""
+    raw, as_json = value.encode(), json.dumps(value)[1:-1]
+    yield "json, PHP: slash escaped", as_json.replace("/", "\\/").encode()
+    for case in (str.lower, str.upper):
+        yield f"json, Go and Gson: {case.__name__} hex", "".join(
+            "\\u" + case(f"{ord(c):04x}") if c in "&<>='" else c for c in as_json).encode()
+    yield "json, PHP with every hex flag", "".join(
+        f"\\u{ord(c):04X}" if c in "&<>'\"" else "\\/" if c == "/" else c for c in value).encode()
+    yield "javascript: hex escapes", "".join(c if c.isalnum() else f"\\x{ord(c):02x}" for c in value).encode()
+    yield "html: decimal entities", "".join(c if c.isalnum() or c == " " else f"&#{ord(c)};" for c in value).encode()
+    yield "html: plus and apostrophe only", value.replace("&", "&amp;").replace("+", "&#43;").replace("'", "&#39;").encode()
+    yield "html: hex entities", "".join(c if c.isalnum() else f"&#x{ord(c):x};" for c in value).encode()
+    yield "html: HEX entities, padded", "".join(c if c.isalnum() else f"&#X{ord(c):04X};" for c in value).encode()
+    yield "html: named entities", html.escape(value).replace("/", "&sol;").replace("+", "&plus;").replace("=", "&equals;").encode()
+    yield "html inside json", json.dumps(html.escape(value))[1:-1].replace("/", "\\/").encode()
+    yield "json inside html", html.escape(json.dumps(value)[1:-1]).encode()
+    yield "url: case mixed in one text", "".join(
+        (f"%{b:02x}" if i % 2 else f"%{b:02X}") if not chr(b).isalnum() else chr(b) for i, b in enumerate(raw)).encode()
+    yield "url, then json", json.dumps(quote(value, safe=""))[1:-1].encode()
+    yield "json, then url", quote(as_json.replace("/", "\\/"), safe="").encode()
+    yield "json three deep", json.dumps(json.dumps(as_json)[1:-1])[1:-1].encode()
+
+
+@pytest.mark.parametrize("label,encoded", list(dialects(KEY)), ids=[l for l, _ in dialects(KEY)])
+def test_the_key_is_removed_in_each_stacks_dialect(tmp_path, label, encoded):
+    assert KEY.encode() not in encoded or label.startswith("html: plus")
+    api = Api(lambda req: ok(b'{"k": "' + encoded + b'"}', b"X-Debug: " + encoded + b"\r\n"))
+    result = Env(tmp_path, api).get()
+    assert result[0] == 200 and result[2] == b'{"k": "' + REDACTED + b'"}' and result[1]["x-debug"] == [GONE]
+
+
+@pytest.mark.parametrize("lead", [40, 41, 42, 50, 55, 56])
+@pytest.mark.parametrize("wrap", [b"\n", b"\r\n", b"\\n", b"\\r\\n", b" "])
+def test_base64_broken_across_lines_with_the_key_over_a_break(tmp_path, lead, wrap):
+    packed = base64.encodebytes(b"a" * lead + KEY.encode() + b" and the rest of it")
+    assert base64.b64encode(KEY.encode())[4:-4] not in packed  # a break falls inside the key
+    packed = packed.strip().replace(b"\n", wrap)
+    result = Env(tmp_path, Api(lambda req: ok(b"<" + packed + b">"))).get()
+    assert result[0] == 200 and REDACTED in result[2]
+    left, right = result[2][1:-1].replace(wrap, b"").split(REDACTED)
+    assert set(base64.b64decode(left[:len(left) // 4 * 4])) <= {ord("a")}
+    for cut in range(4):
+        plain = base64.b64decode(right[cut:len(right) - (len(right) - cut) % 4])
+        assert not any(KEY[i:i + 6].encode() in plain for i in range(len(KEY) - 6))
 
 
 @pytest.mark.parametrize("label,encoded", list(encodings(KEY)), ids=[l for l, _ in encodings(KEY)])
@@ -509,6 +574,56 @@ def test_what_the_api_may_not_put_in_the_agents_hands(tmp_path):
     assert k not in anywhere(*result)
 
 
+@pytest.mark.parametrize("value", ["c0ffee00c0ffee00c0ffee00", "MixedCaseTokenValue42", KEY])
+def test_the_key_as_the_name_of_a_header_is_not_returned(tmp_path, value):
+    def answer(req):
+        sent = next(l for l in req.split(b"\r\n") if l.startswith(b"X-Api-Key")).split(b": ", 1)[1]
+        names = [sent, sent.upper(), b"X-" + sent.lower(), sent.hex().encode(), base64.b64encode(b"k" + sent).rstrip(b"=")]
+        names = [n for n in names if re.fullmatch(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+", n)]
+        assert names
+        return ok(b"ok", b"".join(n + b": 1\r\n" for n in names) + b"X-Kept: yes\r\n")
+    env = Env(tmp_path, Api(answer))
+    env.keys.value = value
+    result = env.get()
+    assert result[0] == 200 and set(result[1]) == {"content-type", "x-kept", "content-length", "connection"}
+    assert value.lower().encode() not in anywhere(*result).lower()
+
+
+def test_a_header_line_the_broker_cannot_read_does_not_hide_how_the_answer_is_packed(tmp_path):
+    """The parser stops at a line with no colon. What came after it, Content-Encoding here, went unseen,
+    and the packed answer was returned unsearched."""
+    packed = gzip.compress(b'{"key": "' + KEY.encode() + b'"}')
+    for i, lines in enumerate([b"x\r\nContent-Encoding: gzip\r\n", b"no colon here\r\nContent-Encoding: gzip\r\n",
+                               b": empty name\r\nContent-Encoding: gzip\r\n", b"Content-Encoding: identity\r\n", b""]):
+        api = Api(lambda req, lines=lines: b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" + lines
+                  + b"Content-Length: %d\r\n\r\n" % len(packed) + packed)
+        result = Env(sub(tmp_path, i), api).get()
+        refused(result, 502, "response_refused")
+        assert packed not in result[2] and packed[10:30] not in result[2]
+
+
+def test_a_header_value_that_is_not_ascii_is_passed_on(tmp_path):
+    name = 'attachment; filename="caf\u00e9.pdf"'.encode("latin-1")
+    api = Api(lambda req: ok(b"ok", b"Content-Disposition: " + name + b"\r\nX-Utf8: caf\xc3\xa9 " + KEY.encode() + b"\r\n"))
+    env = Env(tmp_path, api)
+    raw = env.send(b"GET /api/items HTTP/1.1\r\nHost: movies\r\n\r\n")
+    assert raw[0] == 200 and raw[2] == b"ok"
+    assert raw[1]["content-disposition"] == [name.decode("latin-1")] and raw[1]["x-utf8"] == ["caf\u00c3\u00a9 " + GONE]
+
+
+def test_a_gzip_answer_in_several_members_is_unpacked_to_the_end(tmp_path):
+    """Only the first was read before, and the caller was handed that as if it were the whole answer."""
+    body = gzip.compress(b"first ") + gzip.compress(b"second " + KEY.encode()) + gzip.compress(b" third")
+    result = Env(tmp_path, Api(lambda req: ok(body, b"Content-Encoding: gzip\r\n"))).get()
+    assert result[0] == 200 and result[2] == b"first second " + REDACTED + b" third"
+    for i, bad in enumerate([gzip.compress(b"first") + b"trailing junk " + KEY.encode(),
+                             zlib.compress(b"first") + zlib.compress(KEY.encode())]):
+        name = b"gzip" if bad[:2] == b"\x1f\x8b" else b"deflate"
+        result = Env(sub(tmp_path, i), Api(lambda req, bad=bad, name=name: ok(bad, b"Content-Encoding: " + name + b"\r\n"))).get()
+        refused(result, 502, "response_refused")
+        assert KEY.encode() not in anywhere(*result)
+
+
 def test_an_api_that_answers_with_two_responses_or_none(tmp_path):
     k = KEY.encode()
     api = Api(lambda req: ok(b"first") + ok(b"second " + k))
@@ -540,15 +655,16 @@ def test_a_stream_is_refused(tmp_path, monkeypatch):
     refused(result, 502, "response_refused")
     assert k not in anywhere(*result)
 
-    # An answer that never ends, whatever it calls itself.
+    # An answer that never ends, whatever it calls itself. The API keeps sending until the broker hangs up.
     ticks = iter(range(0, 10_000, 50))
-    monkeypatch.setattr(proxy, "UPSTREAM_TIMEOUT", 120)
 
     def endless(req):
-        return [b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"] + [b"tick " + k + b"\n"] * 200
+        yield b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
+        while True:
+            yield b"tick " + k + b"\n"
     env = Env(sub(tmp_path, "e"), Api(endless), fetch=lambda *a: proxy.fetch(*a, clock=lambda: next(ticks)))
     result = env.get()
-    refused(result, 502, "response_refused")
+    assert "did not end" in refused(result, 502, "response_refused")
     assert k not in anywhere(*result)
 
 
@@ -625,12 +741,48 @@ def test_https_grant_never_falls_back_to_plain(tmp_path, api):
 
 # --- the scrubber on its own ---
 
-def test_forms_are_longest_first_and_never_shorter_than_a_key_may_be():
-    found = forms(KEY, ("Bearer " + KEY,))
-    assert found == sorted(found, key=len, reverse=True) and all(len(f) >= proxy.MIN_SECRET for f in found)
-    assert KEY.encode() in found and base64.b64encode(KEY.encode()) in found
-    assert scrub(b"x" + KEY.encode() + b"y" + KEY.encode(), found) == b"x" + REDACTED + b"y" + REDACTED
-    assert scrub(b"nothing here", found) == b"nothing here"
+def test_the_finder_on_its_own():
+    k = KEY.encode()
+    found = Finder(KEY, ("Bearer " + KEY,))
+    assert found.scrub(b"x" + k + b"y" + k) == b"x" + REDACTED + b"y" + REDACTED
+    assert found.scrub(b"Authorization: Bearer " + k + b"\n") == b"Authorization: " + REDACTED + b"\n"
+    assert found.scrub(b"nothing here") == b"nothing here" and found.scrub(b"") == b""
+    assert found.spans(b"ab" + k + b"cd" + quote(KEY, safe="").encode()) == [(2, 2 + len(k)), (4 + len(k), 4 + len(k) + len(quote(KEY, safe="")))]
+    # Nothing shorter than a key may be is looked for, or ordinary text would be taken out.
+    assert found.scrub(k[:proxy.MIN_SECRET - 1] + b" " + base64.b64encode(k[:5])) == k[:proxy.MIN_SECRET - 1] + b" " + base64.b64encode(k[:5])
+
+
+def test_a_key_that_holds_what_reads_as_an_escape():
+    for value in ("abc%41def&amp;ghi", "tick\\/tock\\u0041+more", "100%25 &lt;sure&gt; \\\\ yes"):
+        found = Finder(value)
+        for label, encoded in list(dialects(value)) + [("plain", value.encode()), ("url", quote(value, safe="").encode())]:
+            assert found.scrub(b"[" + encoded + b"]") == b"[" + REDACTED + b"]", (value, label)
+
+
+def test_the_search_stays_quick_on_a_large_answer(monkeypatch):
+    found = Finder(KEY, ("Bearer " + KEY,))
+    k = json.dumps(KEY).replace("/", "\\/").encode()
+    row = b'{"id": 12345, "name": "A thing", "url": "https:\\/\\/x.example\\/a?b=1&c=2", "text": "caf\\u00e9 &amp; more"}, '
+    for body in (row * 20000 + k + row * 20000, os.urandom(4_000_000) + k, base64.b64encode(os.urandom(3_000_000)) + k,
+                 (KEY[:30].encode() + b" ") * 100_000 + k):
+        start = time.monotonic()
+        out = found.scrub(body)
+        assert time.monotonic() - start < 5 and out.count(REDACTED) == 1 and KEY.encode() not in out
+        assert len(out) == len(body) - len(k) + len(REDACTED) + 2  # the quotes of the JSON string are left
+
+
+def test_an_answer_with_more_escapes_than_can_be_read_in_time_is_refused(tmp_path, monkeypatch):
+    found = Finder(KEY)
+    with pytest.raises(Refusal):
+        found.scrub(b"%41" * (Finder.MAX_ESCAPES + 1))
+    for mark in (b"&", b"\\/", b"%"):
+        with pytest.raises(Refusal):
+            found.scrub(mark * (Finder.MAX_MARKS + 1))
+    monkeypatch.setattr(Finder, "MAX_ESCAPES", 100)
+    result = Env(tmp_path, Api(lambda req: ok(b"%41" * 101 + quote(KEY, safe="").encode()))).get()
+    refused(result, 502, "response_refused")
+    assert KEY.encode() not in anywhere(*result) and quote(KEY, safe="").encode() not in result[2]
+    assert Env(sub(tmp_path, "ok"), Api(lambda req: ok(b"%41" * 20 + quote(KEY, safe="").encode()))).get()[2] == b"%41" * 20 + REDACTED
 
 
 def test_nothing_about_a_call_reaches_the_log_but_its_shape(tmp_path, caplog):

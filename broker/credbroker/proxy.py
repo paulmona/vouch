@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import bisect
 import grp
 import html
+import html.entities
 import http.client
 import json
 import logging
@@ -25,7 +27,7 @@ import time
 import zlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from urllib.parse import quote, quote_plus, urlsplit
+from urllib.parse import urlsplit
 
 import h11
 
@@ -87,35 +89,200 @@ async def deny(call: Call) -> str:
 
 # --- taking the key out of an answer ---
 
-def forms(secret: str, sent: tuple[str, ...] = ()) -> list[bytes]:
-    """Every way the key is looked for in an answer: as it is, URL-encoded (once or twice), JSON- or
-    HTML-escaped, in hex, in UTF-16, and base64 at each of the three places it can fall inside a
-    longer encoded text. An API that changes the key some other way before returning it is not caught. `sent` is what was put on
-    the wire for it (the whole header value), looked for the same ways. Longest first."""
-    out: set[bytes] = set()
-    for text in (secret, *sent):
-        raw = text.encode()
-        out.add(raw)
-        for q in (quote(raw, safe=""), quote(raw), quote_plus(raw), "".join(f"%{b:02X}" for b in raw)):
-            out |= {q.encode(), re.sub(r"%[0-9A-F]{2}", lambda m: m.group().lower(), q).encode()}
-            out.add(quote(q, safe="").encode())  # encoded twice
-        out |= {json.dumps(text)[1:-1].encode(), json.dumps(text, ensure_ascii=False)[1:-1].encode()}
-        out |= {html.escape(text).encode(), html.escape(text, quote=False).encode()}
-        out |= {raw.hex().encode(), raw.hex().upper().encode(), text.encode("utf-16-le"), text.encode("utf-16-be")}
-        for lead in range(3):
-            enc = base64.b64encode(b"\0" * lead + raw)
-            # Only the characters this text alone decides: the ones at each end also depend on its neighbours.
-            core = enc[(0, 2, 3)[lead]:len(enc) - (0, 3, 2)[(lead + len(raw)) % 3]]
-            out |= {core, core.translate(bytes.maketrans(b"+/", b"-_"))}
-        whole = base64.b64encode(raw)
-        out |= {whole, base64.urlsafe_b64encode(raw), whole.rstrip(b"=")}
-    return sorted((f for f in out if len(f) >= MIN_SECRET), key=len, reverse=True)
+# One character written another way. A backslash in front of punctuation (\/ in PHP's JSON, \" and
+# \\ everywhere) is read apart from the rest, because an answer can hold millions of them and these
+# can be read without running any Python for each.
+_SLASHED = re.compile(rb"\\([!-/:-@\[-`{-~])")
+# (A backslash that is itself escaped starts nothing: the level above reads that pair first.)
+_ESCAPE = re.compile(rb"%[0-9A-Fa-f]{2}|\\(?<!\\\\)u[0-9A-Fa-f]{4}|\\(?<!\\\\)x[0-9A-Fa-f]{2}"
+                     rb"|&#[0-9]{1,7};?|&#[xX][0-9A-Fa-f]{1,6};?|&[A-Za-z][A-Za-z0-9]{1,31};?")
+_ENTITY = {name.encode(): ord(text) for name, text in html.entities.html5.items() if len(text) == 1}
+# Base64 is often wrapped (MIME breaks a line every 76 characters), and the break may itself be escaped.
+_GAP = r"(?:[\r\n \t]|\\[rnt])*"
+_B64 = "[A-Za-z0-9+/_-]"
+_BEFORE = re.compile((_B64 + _GAP + r"\Z").encode())
 
 
-def scrub(data: bytes, found: list[bytes]) -> bytes:
-    for f in found:
-        data = data.replace(f, REDACTED)
-    return data
+def _plain(escape: bytes) -> int:
+    """The character an escape stands for, or 0 if it is not one a key can hold."""
+    lead, second = escape[0], escape[1]
+    if lead == 0x25:  # %
+        n = int(escape[1:], 16)
+    elif lead == 0x5c:  # backslash
+        n = int(escape[2:], 16)
+    elif second != 0x23:  # &name;
+        n = _ENTITY.get(escape[1:], 0)
+    else:  # &#47; or &#x2f;
+        digits = escape[2:].rstrip(b";")
+        n = int(digits[1:], 16) if digits[:1] in b"xX" else int(digits)
+    return n if 0x20 <= n < 0x7f else 0
+
+
+class _Unslashed:
+    """An answer with the backslash taken off each escaped piece of punctuation."""
+
+    def __init__(self, below: bytes):
+        self._below, self._at = below, None
+        self.data = _SLASHED.sub(rb"\1", below) if b"\\" in below else below
+
+    def below(self, start: int, end: int) -> tuple[int, int]:
+        if self._at is None:  # worked out only if the key turns up at this level or under it
+            self._at = [m.start() - i for i, m in enumerate(_SLASHED.finditer(self._below))]
+        return self._place(start)[0], self._place(end - 1)[1]
+
+    def _place(self, x: int) -> tuple[int, int]:
+        i = bisect.bisect_right(self._at, x) - 1
+        if i >= 0 and self._at[i] == x:
+            return x + i, x + i + 2
+        return x + i + 1, x + i + 2
+
+
+class _Unescaped:
+    """An answer with one level of the other escapes read, and where each place in it was before."""
+
+    def __init__(self, below: bytes, budget: list[int]):
+        parts, at, size = [], 0, 0
+        self._at, self._start, self._end = [], [], []
+        known: dict[bytes, int] = {}
+        for m in _ESCAPE.finditer(below):
+            start, end = m.span()
+            escape = below[start:end]
+            n = known.get(escape)
+            if n is None:
+                n = known[escape] = _plain(escape)
+            budget[0] -= 1
+            if not n:
+                continue
+            if budget[0] < 0:
+                raise Refusal(502, "response_refused", "the API's answer has more escaped characters than the broker will search")
+            size += start - at
+            parts += (below[at:start], bytes((n,)))
+            self._at.append(size)
+            self._start.append(start)
+            self._end.append(end)
+            size, at = size + 1, end
+        parts.append(below[at:])
+        self.data = b"".join(parts) if self._at else below
+
+    def below(self, start: int, end: int) -> tuple[int, int]:
+        return self._place(start)[0], self._place(end - 1)[1]
+
+    def _place(self, x: int) -> tuple[int, int]:
+        i = bisect.bisect_right(self._at, x) - 1
+        if i < 0:
+            return x, x + 1
+        if self._at[i] == x:
+            return self._start[i], self._end[i]
+        at = self._end[i] + x - self._at[i] - 1
+        return at, at + 1
+
+
+def _levels(data: bytes, budget: list[int]):
+    """`data`, then `data` with its escapes read, level by level, each with the way back to `data`."""
+    layers: list[_Unslashed | _Unescaped] = []
+    if len(data) > Finder.MAX_MARKS and sum(data.count(c) for c in (b"%", b"&", b"\\")) > Finder.MAX_MARKS:
+        raise Refusal(502, "response_refused", "the API's answer has more escaped characters than the broker will search")
+    yield data, layers
+    for _ in range(Finder.DEPTH):
+        for read in (_Unslashed, lambda d: _Unescaped(d, budget)):
+            layer = read(data)
+            if layer.data is not data:
+                layers.append(layer)
+                data = layer.data
+                yield data, layers
+
+
+class Finder:
+    """Finds the key in an answer however the API wrote it: as it is, percent-encoded, JSON- or
+    HTML-escaped (in any mix, and escaped twice over), in hex, in UTF-16, and in base64 wherever it
+    falls inside a longer encoded text, wrapped or not. `sent` is what was put on the wire for it
+    (the whole header value), looked for the same ways. An API that changes the key some other way
+    before returning it is not caught. `anycase` is for header names, which do not keep their case."""
+
+    DEPTH = 3  # escapes inside escapes, this many levels down
+    # Reading an escape takes time, and the API chooses how many there are. Past these the answer is
+    # refused: this many read, or this many of the characters an escape starts with.
+    MAX_ESCAPES = 500_000
+    MAX_MARKS = 2_000_000
+
+    def __init__(self, secret: str, sent: tuple[str, ...] = (), anycase: bool = False):
+        self._anycase = anycase
+        needles: set[bytes] = set()
+        encoded: list[tuple[int, str]] = []
+        for text in dict.fromkeys((secret, *sent)):
+            raw = text.encode()
+            # The key may itself hold something that reads as an escape. Then an answer read one level
+            # down holds the key read one level down, in whichever order its escapes came off.
+            reads, todo = {raw}, [raw]
+            while todo:
+                for read in (_Unslashed(todo[-1]).data, _Unescaped(todo.pop(), [self.MAX_ESCAPES]).data):
+                    if read not in reads:
+                        reads.add(read)
+                        todo.append(read)
+            needles |= reads | {r.replace(b" ", b"+") for r in reads}  # a space is a + in a form
+            digits = raw.hex()
+            encoded += [(len(digits), re.escape(d) + _hex(digits[1:])) for d in {digits[0], digits[0].upper()}]
+            encoded += [(len(raw) * 2, re.escape(text.encode(c).decode("latin-1"))) for c in ("utf-16-le", "utf-16-be")]
+            for lead in range(3):
+                enc = base64.b64encode(b"\0" * lead + raw).decode()
+                cut = (0, 3, 2)[(lead + len(raw)) % 3]
+                # Only the characters this text alone decides are looked for. The one after them that it
+                # shares with its neighbour holds a few bits of it, so that goes too, and any padding.
+                # (The one before is taken in spans(), which is what the empty group at the end is for.)
+                core = [{"+": "+-", "/": "/_"}.get(c, c) for c in enc[(0, 2, 3)[lead]:len(enc) - cut]]
+                rest = "".join(f"{_GAP}[{re.escape(c)}]" for c in core[1:])
+                rest += (f"(?:{_GAP}{_B64})?" if cut else "") + f"(?:{_GAP}=){{0,2}}" + ("()" if lead else "")
+                encoded += [(len(core), re.escape(first) + rest) for first in core[0]]
+        if anycase:
+            needles = {n.lower() for n in needles}
+        self._needles = sorted((n for n in needles if len(n) >= MIN_SECRET), key=len, reverse=True)
+        # Every branch starts with one fixed byte, which lets the search skip through megabytes
+        # without trying each branch at each place.
+        encoded.sort(key=lambda e: -e[0])
+        self._encoded = re.compile("|".join(e for _, e in encoded).encode("latin-1"), re.IGNORECASE if anycase else 0)
+
+    def spans(self, data: bytes) -> list[tuple[int, int]]:
+        """Where the key is, as (start, end) in `data`, in order and not overlapping."""
+        found: list[tuple[int, int]] = []
+        for level, layers in _levels(data, [self.MAX_ESCAPES]):
+            hay = level.lower() if self._anycase else level
+            here: list[tuple[int, int]] = []
+            for needle in self._needles:
+                at = hay.find(needle)
+                while at >= 0:
+                    here.append((at, at + len(needle)))
+                    at = hay.find(needle, at + 1)
+            for m in self._encoded.finditer(hay):
+                start = m.start()
+                if m.lastindex:
+                    # Base64 that began mid-group: the character before holds a few bits of the key's first byte.
+                    before = _BEFORE.search(hay, max(0, start - 80), start)
+                    start = before.start() if before else start
+                here.append((start, m.end()))
+            for layer in reversed(layers):
+                here = [layer.below(*span) for span in here]
+            found += here
+        merged: list[tuple[int, int]] = []
+        for start, end in sorted(found):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+            else:
+                merged.append((start, end))
+        return merged
+
+    def scrub(self, data: bytes) -> bytes:
+        spans = self.spans(data)
+        if not spans:
+            return data
+        out, at = [], 0
+        for start, end in spans:
+            out += [data[at:start], REDACTED]
+            at = end
+        return b"".join([*out, data[at:]])
+
+
+def _hex(digits: str) -> str:
+    return "".join(f"[{d}{d.upper()}]" if d.isalpha() else d for d in digits.lower())
 
 
 # --- the call to the API ---
@@ -144,22 +311,31 @@ def _inflate(body: bytes, encoding: str) -> bytes:
     """An answer that came compressed although the broker asked for it plain. Bounded, so a small
     answer cannot unpack into a huge one."""
     names = [e.strip().lower() for e in encoding.split(",") if e.strip() and e.strip().lower() != "identity"]
-    if not names or not body:
+    if not names:
+        # Compressed all the same, and not said so: it could not be searched, and the caller could unpack it.
+        if body[:2] == b"\x1f\x8b":
+            raise Refusal(502, "response_refused", "the API's answer is compressed and does not say so")
+        return body
+    if not body:
         return body
     if len(names) > 1 or names[0] not in ("gzip", "x-gzip", "deflate"):
         raise Refusal(502, "response_refused", "the API answered in a compressed form the broker cannot read")
     tries = (zlib.MAX_WBITS | 16,) if "gzip" in names[0] else (zlib.MAX_WBITS, -zlib.MAX_WBITS)
     for wbits in tries:
-        d = zlib.decompressobj(wbits)
+        out, left = bytearray(), body
         try:
-            out = d.decompress(body, MAX_BODY + 1)
+            # A gzip answer may be several members end to end. A reader unpacks them all, so the broker does.
+            while left:
+                d = zlib.decompressobj(wbits)
+                out += d.decompress(left, MAX_BODY + 1 - len(out))
+                if len(out) > MAX_BODY or d.unconsumed_tail:
+                    raise Refusal(502, "response_refused", "the API's answer is larger than the broker passes on")
+                if not d.eof or (d.unused_data and wbits != zlib.MAX_WBITS | 16):
+                    raise zlib.error
+                left = d.unused_data
         except zlib.error:
             continue
-        if len(out) > MAX_BODY or d.unconsumed_tail:
-            raise Refusal(502, "response_refused", "the API's answer is larger than the broker passes on")
-        if not d.eof:
-            break
-        return out
+        return bytes(out)
     raise Refusal(502, "response_refused", "the API's compressed answer could not be read")
 
 
@@ -179,6 +355,10 @@ def fetch(grant: Grant, addresses: list[str], method: str, target: str, headers:
         conn.endheaders(body or None)
         conn.sock.settimeout(READ_TIMEOUT)
         resp = conn.getresponse()
+        # A header line the parser could not read ends the headers early for it, and the rest, a
+        # Content-Encoding among them, would go unseen.
+        if resp.msg.defects or resp.msg.get_payload():
+            raise Refusal(502, "response_refused", "the API's answer has a header the broker cannot read")
         if resp.status < 200:
             raise Refusal(502, "response_refused", "the API tried to switch protocols")
         if (resp.getheader("Content-Type") or "").split(";")[0].strip().lower() == "text/event-stream":
@@ -221,7 +401,7 @@ class Proxy:
         self._fetch = fetch
 
     async def call(self, agent: Agent, name: str, method: str, target: str, headers: list[tuple[str, str]],
-                   body: bytes) -> tuple[int, list[tuple[str, str]], bytes, str]:
+                   body: bytes) -> tuple[int, list[tuple[str, bytes]], bytes, str]:
         """One call for `agent`. Returns status, headers, body and the rule's name, or raises Refusal."""
         grant = self.store.api_grant(name) if grants.NAME.fullmatch(name) else None
         if grant is None or agent.name not in grant.agents:
@@ -259,9 +439,10 @@ class Proxy:
         except SecretError as e:
             log.error("%s: %s: the key cannot be read: %s", agent.name, grant.name, e)
             raise Refusal(502, "store_unavailable", "the key for this API cannot be read right now") from None
-        if len(secret.encode()) < MIN_SECRET or not secret.isprintable() or not secret.isascii():
-            log.error("%s: the key is shorter than %d characters or is not plain text, and cannot be kept out of answers",
-                      grant.name, MIN_SECRET)
+        # A space at either end too: an API would trim it, and what it echoed would not be what was sent.
+        if len(secret.encode()) < MIN_SECRET or not secret.isprintable() or not secret.isascii() or secret != secret.strip():
+            log.error("%s: the key is shorter than %d characters, is not plain text, or starts or ends with a space, "
+                      "and cannot be kept out of answers", grant.name, MIN_SECRET)
             raise Refusal(502, "store_unavailable", "the key for this API cannot be used safely")
 
         if grant.basic:
@@ -289,7 +470,7 @@ class Proxy:
         status, got, data = await asyncio.to_thread(self._fetch, grant, addresses, method,
                                                     u.path.rstrip("/") + target, out, body)
 
-        found = forms(secret, (auth[1],))
+        found, in_name = Finder(secret, (auth[1],)), Finder(secret, (auth[1],), anycase=True)
         listed = {t.strip().lower() for k, v in got if k.lower() == "connection" for t in v.split(",")}
         back = []
         for k, v in got:
@@ -299,8 +480,10 @@ class Proxy:
             # A folded header arrives with its line break still in it. It is not passed on.
             if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", k) or re.search(r"[\x00-\x08\x0a-\x1f\x7f]", v):
                 continue
-            back.append((k, scrub(v.encode("latin-1", "replace"), found).decode("latin-1")))
-        return status, back, scrub(data, found), rule.name
+            if in_name.spans(k.encode()):
+                continue  # the key as a header's name. Names do not keep their case, so it is looked for in any
+            back.append((k, found.scrub(v.encode("latin-1", "replace"))))
+        return status, back, found.scrub(data), rule.name
 
     # --- HTTP on the socket ---
 
