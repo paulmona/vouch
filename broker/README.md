@@ -176,6 +176,37 @@ Vouch's `vouch-broker` group to open it.
 Standing approvals ("always allow") are checked first. A sign-in covered by one
 does not ask Vouch.
 
+## Admin page
+
+API grants (which agent may call which API, with which key, on which paths) are
+managed in a browser. The broker serves the page itself, to this machine only:
+
+    sudo credbroker admin set-password          # once; asks for the password twice
+    ssh -L 8377:127.0.0.1:8377 <this machine>   # from your own computer
+    # then open http://127.0.0.1:8377
+
+From the page you can add, change and remove grants, pick a key's reference from
+1Password or Vault by name, test a grant's address, certificate and key without
+calling the API, revoke approvals, and read the request log and the history of
+every change. A grant saved there is in force at once: no file to edit, no
+restart. `credbroker grant ...` does the same from the command line.
+
+- **One account.** Only an Argon2 hash of the password is kept, in
+  `/etc/credbroker/admin.json`, which agents cannot read. Setting a new password
+  signs everyone out.
+- **Wrong passwords** are slowed (1, 2, 4, then 8 seconds), and the fifth in a
+  row locks sign-in for 15 minutes. Anyone who can reach the page can cause
+  that lock, agents on this machine included, which is one reason to keep it on
+  127.0.0.1.
+- **Sessions** end after 30 minutes unused and after 12 hours whatever happens.
+  They are kept in memory, so restarting the broker signs everyone out.
+- **No key is ever shown.** The picker lists names; the test says only whether
+  a key can be read.
+- **On the network.** Serving the page to other machines needs TLS: either the
+  broker's own certificate (`tls_cert` and `tls_key`) or a reverse proxy
+  (`origin`). See `[admin]` in `config.example.toml`. `enabled = false` turns
+  the page off.
+
 ## Leak check
 
 `credbroker-leakcheck` runs once a day, at 04:30 local time plus a random delay

@@ -170,6 +170,10 @@ class Store:
         cols = ", ".join(f"{k} = ?" for k in fields)
         self._q(f"UPDATE requests SET {cols} WHERE request_id = ?", (*fields.values(), request_id))  # noqa: S608 - column names checked against OUTCOME_FIELDS
 
+    def recent_requests(self, limit: int = 200) -> list[dict]:
+        """The request log, newest first."""
+        return [dict(r) for r in self._q("SELECT * FROM requests ORDER BY ts DESC, rowid DESC LIMIT ?", (limit,))]
+
     def get_request(self, request_id: str) -> dict | None:
         rows = self._q("SELECT * FROM requests WHERE request_id = ?", (request_id,))
         return dict(rows[0]) if rows else None

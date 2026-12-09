@@ -36,6 +36,31 @@ admin = true
 roots = ["/home/*/.claude", "/var/lib/credbroker"]
 # canary_file = "/var/lib/credbroker/leakcheck-canary.jsonl"
 
+# The admin page: where you add and change API grants in a browser, revoke
+# approvals and read the request log. It is on unless you turn it off, and it
+# is served to this machine only (reach it with an ssh tunnel to the same port:
+# ssh -L 8377:127.0.0.1:8377 <this machine>, then http://127.0.0.1:8377). Nobody
+# can sign in until root sets its password: sudo credbroker admin set-password
+#
+#   enabled   false to not serve the page at all. Default true.
+#   listen    the address and port. Default "127.0.0.1:8377". Any address that
+#             is not this machine itself needs tls_cert and tls_key, because the
+#             password would otherwise cross the network in the clear.
+#   tls_cert  a certificate file, and
+#   tls_key   its key, for the broker to serve the page over https itself. The
+#             broker's user must be able to read both.
+#   origin    set this instead when a reverse proxy with TLS is in front of the
+#             page: the address you open, like "https://vouch-admin.example".
+#             The page then answers to that name only. Keep `listen` on
+#             127.0.0.1 and have the proxy pass the Host header on unchanged.
+
+# [admin]
+# enabled = true
+# listen = "127.0.0.1:8377"
+# tls_cert = "/etc/credbroker/admin.pem"
+# tls_key = "/etc/credbroker/admin.key"
+# origin = "https://vouch-admin.example"
+
 # MQTT is optional and off unless this table has a url. When it is on, the
 # broker publishes one event per sign-in request and a heartbeat, and the leak
 # check publishes one event when it finds something. No event carries a

@@ -1,12 +1,14 @@
 """Settings: the config file (agents, leak check, MQTT) and fixed paths."""
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import pwd
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 log = logging.getLogger("credbroker")
 
@@ -20,10 +22,14 @@ VOUCH_SOCKET = os.environ.get("CREDBROKER_VOUCH_SOCKET", "/run/vouch/broker.sock
 # What the port guard says it is enforcing: "port uid" per line. Empty turns the check off,
 # for a machine that restricts the DevTools ports some other way.
 GUARD_STATE = os.environ.get("CREDBROKER_GUARD_STATE", "/run/vouch-browser/guarded")
+# The admin page's account: a user name and an Argon2 hash of its password. Written by root with
+# `credbroker admin set-password`, read by the broker, and never readable by an agent.
+ADMIN_FILE = os.environ.get("CREDBROKER_ADMIN_FILE", "/etc/credbroker/admin.json")
 
 FIELDS = {"op_token_key": str, "cdp_port": int, "admin": bool}
 LEAKCHECK_FIELDS = {"roots": list, "canary_file": str}
 MQTT_FIELDS = {"url": str, "event_topic": str, "status_topic": str, "ha_discovery": bool}
+ADMIN_FIELDS = {"enabled": bool, "listen": str, "tls_cert": str, "tls_key": str, "origin": str}
 
 
 @dataclass(frozen=True)
@@ -52,10 +58,28 @@ class Mqtt:
 
 
 @dataclass(frozen=True)
+class AdminPage:
+    """The web page for managing API grants. On this machine only unless `listen` says otherwise."""
+    enabled: bool = True
+    listen: str = "127.0.0.1:8377"
+    tls_cert: str | None = None
+    tls_key: str | None = None
+    # The address the page is opened at when something in front of the broker serves it (a reverse
+    # proxy with TLS): "https://vouch-admin.example". Requests for any other address are refused.
+    origin: str | None = None
+
+    @property
+    def address(self) -> tuple[str, int]:
+        host, _, port = self.listen.rpartition(":")
+        return host.strip("[]"), int(port)
+
+
+@dataclass(frozen=True)
 class Config:
     agents: dict[int, Agent]  # keyed by uid
     leakcheck: Leakcheck = field(default_factory=Leakcheck)
     mqtt: Mqtt = field(default_factory=Mqtt)
+    admin: AdminPage = field(default_factory=AdminPage)
 
 
 def _checked(path: Path, where: str, given: dict, fields: dict[str, type]) -> dict:
@@ -83,7 +107,7 @@ def load(path: Path = CONFIG_FILE) -> Config:
             table = tomllib.load(f)
     except FileNotFoundError:
         raise SystemExit(f"credbroker: no config file at {path} (set CREDBROKER_CONFIG to use another path)") from None
-    if extra := set(table) - {"agents", "leakcheck", "mqtt"}:
+    if extra := set(table) - {"agents", "leakcheck", "mqtt", "admin"}:
         raise ValueError(f"{path}: unknown table(s) {sorted(extra)}")
     agents: dict[int, Agent] = {}
     for name, a in table.get("agents", {}).items():
@@ -105,4 +129,26 @@ def load(path: Path = CONFIG_FILE) -> Config:
     mq = _checked(path, "mqtt", table.get("mqtt", {}), MQTT_FIELDS)
     if "url" in mq and not mq["url"].startswith(("mqtt://", "mqtts://")):
         raise ValueError(f"{path}: mqtt.url must start with mqtts:// (TLS) or mqtt://")
-    return Config(agents, Leakcheck(**lc), Mqtt(**mq))
+    return Config(agents, Leakcheck(**lc), Mqtt(**mq), _admin(path, _checked(path, "admin", table.get("admin", {}), ADMIN_FIELDS)))
+
+
+def _admin(path: Path, given: dict) -> AdminPage:
+    page = AdminPage(**given)
+    try:
+        host, port = page.address
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        raise ValueError(f'{path}: admin.listen must be an IP address and a port, like "127.0.0.1:8377"') from None
+    if not 0 < port < 65536:
+        raise ValueError(f"{path}: admin.listen: the port must be between 1 and 65535")
+    if bool(page.tls_cert) != bool(page.tls_key):
+        raise ValueError(f"{path}: admin.tls_cert and admin.tls_key go together")
+    # The password crosses whatever network the page is served to.
+    if not loopback and not page.tls_cert:
+        raise ValueError(f"{path}: admin.listen is not this machine only, so it needs admin.tls_cert and admin.tls_key. "
+                         "Or keep it on 127.0.0.1 and put a reverse proxy with TLS in front of it")
+    if page.origin is not None:
+        u = urlsplit(page.origin)
+        if u.scheme != "https" or not u.netloc or u.path or u.query or u.fragment or "@" in u.netloc:
+            raise ValueError(f'{path}: admin.origin must be an https address with no path, like "https://vouch-admin.example"')
+    return page
