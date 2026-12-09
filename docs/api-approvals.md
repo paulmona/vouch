@@ -71,6 +71,24 @@ so the broker refuses those without asking you. To let an agent add a movie,
 add a second rule, for example `add` with `POST /api/v3/movie` and "once", so
 that every addition is asked for.
 
+If the API publishes a description of itself (OpenAPI 3 or Swagger 2.0, as
+JSON), the page can write the rules for you. Give the description's address
+and choose **Load from this address**, or choose **Look for it on the API** to
+try the usual places under the grant's address. Tick the groups the agents
+may call, reading and changing apart, and choose **Replace the rules below
+with what is ticked**. The rules are then ordinary ones: check them, edit them
+if you like, and save.
+
+- The broker fetches the description without the key. An API that shows its
+  description only to a caller with a key will not work here.
+- A group's calls are written as one line ending in `/**` where the
+  description lists nothing else under that path. That also allows anything
+  the API serves there and does not describe.
+- A path such as `/movie/*` allows every name in that place. Where that takes
+  in a call from a group you did not tick, the page says which.
+- Groups that may show or change credentials are marked. The mark is a hint
+  from the words in the description: an unmarked group is not thereby safe.
+
 **Test connection** checks the address, the certificate and that the key can be
 read. It does not call the API. **Save** puts the grant in force at once.
 

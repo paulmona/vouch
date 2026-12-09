@@ -87,6 +87,8 @@ textarea, select { width: 100%; box-sizing: border-box; padding: 8px; font: 14px
 select { width: auto; font: inherit; } .rule { border-top: 1px solid #e3e5e8; margin-top: 12px; }
 button.quiet { background: #fff; color: #1f5fd1; border: 1px solid #1f5fd1; } button.danger { background: #b3261e; }
 button.link { background: none; color: #1f5fd1; padding: 0; text-align: left; }
+ul.spec li { border-top: 1px solid #e3e5e8; padding: 8px 0; } ul.spec label { display: inline; margin: 0 12px 0 8px; font-weight: normal; }
+ul.spec ul li { border: 0; padding: 2px 0; } details summary { color: #5b6169; cursor: pointer; padding: 4px 0; } .warn { color: #8a5a00; font-size: 13px; }
 .actions { display: flex; gap: 12px; flex-wrap: wrap; margin: 16px 0; } ul.plain { list-style: none; padding: 0; }
 pre { white-space: pre-wrap; background: #fff; border: 1px solid #e3e5e8; padding: 8px 12px; overflow-x: auto; font-size: 13px; margin: 4px 0; }
 td.mono { font: 13px/1.4 ui-monospace, monospace; word-break: break-all; }
@@ -104,6 +106,7 @@ td.mono { font: 13px/1.4 ui-monospace, monospace; word-break: break-all; }
   fieldset { padding: 8px 14px 16px; } form.card { margin: 24px auto; padding: 20px; }
   button { min-height: 44px; } button.plain, button.link { min-height: 0; } button.link { padding: 10px 0; }
   input[type=text], input[type=password], textarea, select { font-size: 16px; } select { max-width: 100%; min-height: 44px; }
+  ul.spec label { display: inline-block; padding: 8px 0; }
   fieldset label.pick { padding: 8px 0; } .actions button { flex: 1 1 auto; }
 }
 """
@@ -290,8 +293,9 @@ class Admin:
         self._hosts = {f"{literal}:{port}", f"localhost:{port}"} if not settings.origin else {urlsplit(settings.origin).netloc}
         self._origins = {f"{'https' if self.secure else 'http'}://{h}" for h in self._hosts}
         from .adminpages import Pages
+        self.pages = Pages(self)
         self.routes = {("GET", "/login"): self.login_form, ("POST", "/login"): self.login, ("POST", "/logout"): self.logout,
-                       **Pages(self).routes}
+                       **self.pages.routes}
         self.open_routes = {("GET", "/login"), ("POST", "/login")}
 
     # --- sessions ---
