@@ -59,10 +59,15 @@ class PushHandler {
         if (!systemShown) await notifier.showRequest(requestId);
       case ClearPush(:final requestId):
         await notifier.clearRequest(requestId);
-      case AlertPush(:final alertId):
+      case AlertPush(:final alertId, :final notice):
         if (systemShown) break;
         final text = await onAlert?.call(alertId);
-        await notifier.showAlert(alertId, title: text?.title, body: text?.body);
+        await notifier.showAlert(
+          alertId,
+          title: text?.title,
+          body: text?.body,
+          notice: notice,
+        );
       case HeartbeatPush(:final heartbeatId):
         await onHeartbeat?.call(heartbeatId);
       case SmsUpdatedPush():

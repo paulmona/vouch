@@ -105,6 +105,57 @@ abstract final class SampleRequests {
       decidedBy: decidedBy,
     );
   }
+
+  /// A grant being changed. By default it points the key at a new host;
+  /// with [onlyForward] only the headers an agent may send change.
+  static ApprovalRequest grantChange({
+    DateTime? now,
+    bool onlyForward = false,
+  }) {
+    final t = now ?? DateTime.now();
+    final expiresAt = t.add(const Duration(minutes: 4, seconds: 50));
+    GrantSnapshot snap({
+      required String host,
+      List<String> forward = const [],
+    }) => GrantSnapshot(
+      description: 'Movie library',
+      upstream: 'https://$host',
+      upstreamHost: host,
+      secretRef: 'op://Agents/Movies/api key',
+      auth: 'X-Api-Key header',
+      agents: ['research'],
+      forward: forward,
+      rules: [
+        GrantSnapshotRulesInner(
+          name: 'read',
+          matches: ['GET /api/v3/**'],
+          longest: GrantSnapshotRulesInnerLongestEnum.timed,
+        ),
+      ],
+    );
+    final after = onlyForward
+        ? snap(host: 'movies.example.com:7878', forward: ['If-Match'])
+        : snap(host: 'movies.example.net:7878');
+    return ApprovalRequest(
+      requestId: 'e5f6a7b8c9d0e1f2',
+      kind: ApprovalRequestKindEnum.grantChange,
+      agent: 'admin page',
+      site: onlyForward ? 'movies.example.com' : 'movies.example.net',
+      grantChange: GrantChange(
+        change: GrantChangeChangeEnum.changed,
+        grantName: 'movies',
+        before: snap(host: 'movies.example.com:7878'),
+        after: after,
+      ),
+      allowedDecisions: const [
+        ApprovalRequestAllowedDecisionsEnum.once,
+        ApprovalRequestAllowedDecisionsEnum.deny,
+      ],
+      createdAt: expiresAt.subtract(const Duration(minutes: 5)),
+      expiresAt: expiresAt,
+      state: ApprovalRequestStateEnum.pending,
+    );
+  }
 }
 
 /// A decider that waits a moment and returns a fixed outcome, or the natural

@@ -17,7 +17,7 @@ import 'package:vouch/push/push_service.dart';
 import '../helpers/fake_keys.dart';
 
 class _Notifier implements RequestNotifier {
-  final alerts = <({String id, String? title, String? body})>[];
+  final alerts = <({String id, String? title, String? body, bool notice})>[];
   @override
   Future<void> clearRequest(String requestId) async {}
   @override
@@ -27,8 +27,13 @@ class _Notifier implements RequestNotifier {
     String? body,
   }) async {}
   @override
-  Future<void> showAlert(String alertId, {String? title, String? body}) async =>
-      alerts.add((id: alertId, title: title, body: body));
+  Future<void> showAlert(
+    String alertId, {
+    String? title,
+    String? body,
+    bool notice = false,
+  }) async =>
+      alerts.add((id: alertId, title: title, body: body, notice: notice));
 }
 
 class _NoReminders implements ReminderScheduler {
@@ -89,6 +94,25 @@ void main() {
     },
     onContact: () async => contacts.add('heard'),
   );
+
+  test('a notice push shows as a notice, not as a problem', () async {
+    final n = _Notifier();
+    final h = backgroundPushHandler(notifier: n, scheduler: _NoReminders());
+    await h.handle({
+      'v': '1',
+      'kind': 'notice',
+      'alert_id': 'notice_0123456789',
+    });
+    expect(n.alerts.single.id, 'notice_0123456789');
+    expect(n.alerts.single.notice, isTrue);
+  });
+
+  test('an alert push is not a notice', () async {
+    final n = _Notifier();
+    final h = backgroundPushHandler(notifier: n, scheduler: _NoReminders());
+    await h.handle({'v': '1', 'kind': 'alert', 'alert_id': 'alert_0123456789'});
+    expect(n.alerts.single.notice, isFalse);
+  });
 
   // On Android an alert that arrives while Vouch is not on screen is
   // handled in the background isolate. It shows Vouch's fixed text: the

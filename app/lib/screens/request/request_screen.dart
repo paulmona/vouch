@@ -11,6 +11,7 @@ import '../../text/shown_text.dart';
 import '../../widgets/vouch_mark.dart';
 import 'api_call_details.dart';
 import 'countdown.dart';
+import 'grant_change_details.dart';
 
 /// Called when the person taps a button. Runs the fingerprint prompt, signs
 /// and posts the decision, and reports what happened. A [Cancelled]
@@ -272,6 +273,10 @@ class _RequestBody extends StatelessWidget {
                   const SizedBox(height: 20),
                   _Detail(label: 'Login', value: title),
                 ],
+                if (request.isGrantChange) ...[
+                  const SizedBox(height: 8),
+                  GrantChangeDetails(change: request.grantChange!),
+                ],
                 if (request.isApiCall) ...[
                   const SizedBox(height: 20),
                   ApiCallDetails(request: request),
@@ -363,7 +368,22 @@ class _Headline extends StatelessWidget {
       maxLines: 2,
       overflow: TextOverflow.ellipsis,
     );
-    final rest = request.isApiCall
+    final rest = request.isGrantChange
+        ? Text.rich(
+            TextSpan(
+              children: [
+                TextSpan(
+                  text:
+                      'would like approval to ${request.grantVerb} the '
+                      'grant ',
+                  style: base,
+                ),
+                TextSpan(text: request.shownGrantName, style: site),
+              ],
+            ),
+            style: base,
+          )
+        : request.isApiCall
         ? Text.rich(
             TextSpan(
               children: [
@@ -435,6 +455,10 @@ class _Target extends StatelessWidget {
             Text(
               request.isSmsContact
                   ? 'Text to'
+                  : request.isGrantChange
+                  ? (request.grantChange!.after == null
+                        ? 'Its key was sent to'
+                        : 'Its key will be sent to')
                   : request.isApiCall
                   ? 'Sent to'
                   : 'Site',
@@ -446,7 +470,11 @@ class _Target extends StatelessWidget {
             // For a text, the number: it is what approving permits. The
             // name the agent chose follows, one line at most.
             _TailText(
-              request.isSmsContact ? request.shownNumber : request.shownSite,
+              request.isSmsContact
+                  ? request.shownNumber
+                  : request.isGrantChange
+                  ? request.shownKeyHost
+                  : request.shownSite,
               // A number fits in two lines at any normal size; four leaves
               // room for marked hidden characters before anything is cut.
               // Never more than about half the screen's height, so a short
@@ -458,6 +486,18 @@ class _Target extends StatelessWidget {
               labels: !request.isSmsContact,
               style: style,
             ),
+            // A key pointed somewhere new goes there from now on: the old
+            // host sits right under the new one so the move is plain.
+            if (request.shownOldKeyHost case final old?) ...[
+              const SizedBox(height: 4),
+              Text(
+                'Instead of $old',
+                style: theme.textTheme.bodyLarge?.copyWith(
+                  color: scheme.error,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
             // Labelled as the agent's, like the reason: a name such as
             // "+1 (416) 555-0199" must not read as a second number.
             if (request.isSmsContact)
@@ -806,6 +846,20 @@ class _OutcomeBody extends StatelessWidget {
         '$agent can $what from now on without asking. '
             'To stop this, ask the agent to revoke it.',
       ),
+      Approved() when request.isGrantChange => (
+        Icons.check,
+        scheme.primaryContainer,
+        scheme.onPrimaryContainer,
+        'Approved',
+        'The change to ${request.shownGrantName} takes effect now.',
+      ),
+      Denied() when request.isGrantChange => (
+        Icons.block,
+        scheme.surfaceContainerHighest,
+        scheme.onSurface,
+        'Denied',
+        'The grant ${request.shownGrantName} stays as it was.',
+      ),
       Approved() when request.isSmsContact => (
         Icons.check,
         scheme.primaryContainer,
@@ -909,7 +963,10 @@ class _OutcomeBody extends StatelessWidget {
                   ),
                   textAlign: TextAlign.center,
                 ),
-                if (request.isApiCall && outcome is! Failed) ...[
+                if (request.isGrantChange && outcome is! Failed) ...[
+                  const SizedBox(height: 28),
+                  _Detail(label: 'Key sent to', value: request.shownKeyHost),
+                ] else if (request.isApiCall && outcome is! Failed) ...[
                   const SizedBox(height: 28),
                   _Detail(label: 'Call', value: request.shownEndpoint),
                 ] else if (request.isSmsContact && outcome is! Failed) ...[
@@ -956,7 +1013,10 @@ class _OutcomeBody extends StatelessWidget {
 }
 
 /// Exposed for the debug preview and tests: the headline a request renders.
-String requestHeadline(ApprovalRequest r) => r.isApiCall
+String requestHeadline(ApprovalRequest r) => r.isGrantChange
+    ? '${r.shownAgent} would like approval to ${r.grantVerb} the grant '
+          '${r.shownGrantName}'
+    : r.isApiCall
     ? '${r.shownAgent} would like approval to call ${r.shownApiName}'
     : r.isSmsContact
     ? '${r.shownAgent} would like approval to text ${r.shownNumber}'

@@ -19,8 +19,12 @@ class _FakeNotifier implements RequestNotifier {
   Future<void> clearRequest(String requestId) async => cleared.add(requestId);
 
   @override
-  Future<void> showAlert(String alertId, {String? title, String? body}) async =>
-      alerts.add(alertId);
+  Future<void> showAlert(
+    String alertId, {
+    String? title,
+    String? body,
+    bool notice = false,
+  }) async => alerts.add(alertId);
 }
 
 class _FakeReceipts implements PushReceipts {
