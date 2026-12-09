@@ -1,6 +1,6 @@
 [project]
 name = "credbroker"
-version = "0.2.0"
+version = "0.2.1"
 description = "Agent credential broker: AI agents sign in with logins the owner keeps in 1Password, approved from the owner's phone. The broker types the login itself and does not hand the password to the agent."
 requires-python = ">=3.12,<3.14"
 license = "Apache-2.0"
