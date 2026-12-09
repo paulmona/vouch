@@ -27,6 +27,7 @@ from .assisted import ASSIST_TTL, Assisted, FieldRefused, type_into
 from .config import Agent
 from .events import Bus
 from .fill import FillFailed, _find, answer_for, fill
+from .grantchanges import Changes
 from .grants import NAME
 from .match import NoMatch, choose, parse, site_matches
 from .onepw import AgentVault, Login, OnePasswordError
@@ -426,7 +427,8 @@ async def run() -> None:
     if cfg.admin.enabled:
         # Where the owner manages API grants. A port that is taken stops the page and nothing else.
         try:
-            page = await Admin(store, cfg.admin, proxy.secrets, tuple(sorted(a.name for a in agents.values()))).serve()
+            changes = Changes(store, VouchApprovals(config.VOUCH_SOCKET), cfg.grants, proxy.secrets.forget)
+            page = await Admin(store, cfg.admin, proxy.secrets, tuple(sorted(a.name for a in agents.values())), changes=changes).serve()
             log.info("admin page on %s%s", cfg.admin.listen, "" if read_account() else
                      ": no account yet, so nobody can sign in. Run: credbroker admin set-password")
         except (OSError, ssl.SSLError) as e:

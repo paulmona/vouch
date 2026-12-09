@@ -7,6 +7,8 @@ import sqlite3
 import pytest
 
 from credbroker import grantcli, grants
+from credbroker.config import GrantChanges
+from credbroker.grantchanges import Changes
 from credbroker.grantcli import Refused
 from credbroker.grants import GrantError, PathError, check, find_rule, parse, rule_hash, segments
 from credbroker.store import Store
@@ -583,8 +585,13 @@ class FakeSecrets:
             raise self.fail
 
 
+def quiet(store):
+    """Changes with no phone to tell: what the phone is told and asked is tested in test_grantchanges.py."""
+    return Changes(store, policy=GrantChanges(notify_grant_changes=False))
+
+
 def cli(store, *argv, secrets=None, stdin=""):
-    return grantcli.run(list(argv), store, lambda: secrets or FakeSecrets(), io.StringIO(stdin), who="root (command line)")
+    return grantcli.run(list(argv), store, lambda: secrets or FakeSecrets(), io.StringIO(stdin), who="root (command line)", changes=quiet)
 
 
 @pytest.fixture(autouse=True)
@@ -646,7 +653,7 @@ def test_nothing_is_saved_when_the_key_cannot_be_read(store, tmp_path):
 
     def never():
         raise AssertionError("the stores were opened")
-    assert grantcli.run(["add", "--no-check", "-"], store, never, io.StringIO(TOML), who="t") == ["movies: added"]
+    assert grantcli.run(["add", "--no-check", "-"], store, never, io.StringIO(TOML), who="t", changes=quiet) == ["movies: added"]
 
 
 def test_every_agent_on_the_grant_is_checked(store):

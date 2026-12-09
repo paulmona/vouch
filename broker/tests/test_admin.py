@@ -58,7 +58,7 @@ class FakeKeys:
 class Site:
     """An admin page with one account, and a browser's worth of cookies."""
 
-    def __init__(self, tmp_path, store=None, settings=None, keys=None, account=True, agents=("assistant", "research")):
+    def __init__(self, tmp_path, store=None, settings=None, keys=None, account=True, agents=("assistant", "research"), changes=None):
         self.now = [1000.0]
         self.file = str(tmp_path / "admin.json")
         if account:
@@ -66,7 +66,7 @@ class Site:
         self.store = store or Store(tmp_path / "admin.db")
         self.keys = keys or FakeKeys()
         self.admin = Admin(self.store, settings or AdminPage(), self.keys, agents, clock=lambda: self.now[0],
-                           account=lambda: admin.read_account(self.file))
+                           account=lambda: admin.read_account(self.file), changes=changes)
         self.cookies: dict[str, str] = {}
         self.origin = ORIGIN if not (settings and settings.origin) else settings.origin
         self.csrf = ""
@@ -82,7 +82,7 @@ class Site:
             head.setdefault("content-type", "application/x-www-form-urlencoded")
             body = urlencode(form or [], doseq=True).encode() if not isinstance(form, bytes) else form
         head = {k: v for k, v in head.items() if v != "(none)"}
-        a = asyncio.run(self.admin.respond(method, target, head, body))
+        a = self.run(self.admin.respond(method, target, head, body))
         for name, value in a.headers:
             if name == "Set-Cookie" and cookies is None:
                 k, _, v = value.split(";")[0].partition("=")
@@ -90,6 +90,8 @@ class Site:
         a.text = a.body.decode()
         a.where = dict(a.headers).get("Location")
         return a
+
+    run = staticmethod(asyncio.run)  # a test that needs work to go on between requests keeps one loop instead
 
     def get(self, target, **kw):
         return self.call("GET", target, **kw)

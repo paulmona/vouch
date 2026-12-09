@@ -78,11 +78,19 @@ class AdminPage:
 
 
 @dataclass(frozen=True)
+class GrantChanges:
+    """What happens when an API grant is added, changed or removed, from the admin page or the command line."""
+    notify_grant_changes: bool = True  # tell the owner's phones of each change
+    require_phone_for_grant_changes: bool = False  # hold each change until the owner approves it on a phone
+
+
+@dataclass(frozen=True)
 class Config:
     agents: dict[int, Agent]  # keyed by uid
     leakcheck: Leakcheck = field(default_factory=Leakcheck)
     mqtt: Mqtt = field(default_factory=Mqtt)
     admin: AdminPage = field(default_factory=AdminPage)
+    grants: GrantChanges = field(default_factory=GrantChanges)
 
 
 def _checked(path: Path, where: str, given: dict, fields: dict[str, type]) -> dict:
@@ -110,7 +118,7 @@ def load(path: Path = CONFIG_FILE) -> Config:
             table = tomllib.load(f)
     except FileNotFoundError:
         raise SystemExit(f"credbroker: no config file at {path} (set CREDBROKER_CONFIG to use another path)") from None
-    if extra := set(table) - {"agents", "leakcheck", "mqtt", "admin"}:
+    if extra := set(table) - {"agents", "leakcheck", "mqtt", "admin", "grants"}:
         raise ValueError(f"{path}: unknown table(s) {sorted(extra)}")
     agents: dict[int, Agent] = {}
     for name, a in table.get("agents", {}).items():
@@ -146,7 +154,8 @@ def load(path: Path = CONFIG_FILE) -> Config:
         if a.api_port in taken:
             raise ValueError(f"{path}: agents.{a.name}.api_port {a.api_port} is already {taken[a.api_port]}")
         taken[a.api_port] = f"agents.{a.name}.api_port"
-    return Config(agents, Leakcheck(**lc), Mqtt(**mq), page)
+    changes = _checked(path, "grants", table.get("grants", {}), {"notify_grant_changes": bool, "require_phone_for_grant_changes": bool})
+    return Config(agents, Leakcheck(**lc), Mqtt(**mq), page, GrantChanges(**changes))
 
 
 def _admin(path: Path, given: dict) -> AdminPage:

@@ -112,6 +112,17 @@ class VouchApprovals:
         return await self._ask(request_id, API_STATES[longest] | {"deny", "timeout"}, {
             "kind": "api_call", "agent": agent.capitalize(), "site": site, "longest": longest, "api_call": api_call})
 
+    async def ask_grant_change(self, request_id: str, who: str, grant_change: dict) -> Decision:
+        """Ask about a change to a grant (GrantChange in api/broker.yaml). Only `once` is a yes."""
+        return await self._ask(request_id, {"once", "deny", "timeout"}, {
+            "kind": "grant_change", "agent": self._plain(who)[:64], "grant_change": grant_change})
+
+    def notice(self, notice_id: str, grant_change: dict) -> None:
+        """Tell the owner's phones that a grant changed. Vouch writes the words from the change itself."""
+        status, resp = self._call("POST", "/v1/notices", {"notice_id": notice_id, "grant_change": grant_change})
+        if status != 202:
+            raise ApprovalError(f"Vouch refused the notice: HTTP {status} {resp.get('code', '')}")
+
     async def _ask(self, request_id: str, answers: set[str], request: dict) -> Decision:
         expires = datetime.now(UTC) + timedelta(seconds=self._timeout)
         t = time.monotonic()
