@@ -1,4 +1,5 @@
 import '../api/vouch_api_client.dart';
+import '../model/decision.dart';
 import '../sms/phone_format.dart';
 import '../text/shown_text.dart';
 
@@ -31,13 +32,74 @@ extension RequestKind on ApprovalRequest {
     return ShownText.oneLine(name);
   }
 
+  /// An agent asking to call an API with a key it never sees.
+  bool get isApiCall =>
+      kind == ApprovalRequestKindEnum.apiCall && apiCall != null;
+
+  /// The API's name, and the method and path, as the phone shows them.
+  String get shownApiName => ShownText.oneLine(apiCall?.apiName ?? '');
+  String get shownEndpoint {
+    final a = apiCall;
+    if (a == null) return '';
+    final q = a.query;
+    return ShownText.oneLine(
+      '${a.method.toJson()} ${a.path}${q == null ? '' : '?$q'}',
+    );
+  }
+
   /// "text (204) 555-0150", "sign in to shop.example.com", ...: what
   /// approving allows. Always the number: the agent chooses the name, and
   /// could make it look like another number.
-  String get allows =>
-      isSmsContact ? 'text $shownNumber' : 'sign in to $shownSite';
+  String get allows => isSmsContact
+      ? 'text $shownNumber'
+      : isApiCall
+      ? 'send $shownEndpoint to $shownApiName'
+      : 'sign in to $shownSite';
 
-  /// Only sign-ins can be allowed for good; the contract refuses `always`
-  /// for anything else.
-  bool get canAlways => !isSmsContact;
+  /// The buttons to offer, in the server's order, Deny last. A server older
+  /// than API 0.5.0 sends no list: then what it allowed before.
+  List<Decision> get offered {
+    final from = allowedDecisions.isNotEmpty
+        ? [
+            for (final d in allowedDecisions)
+              switch (d) {
+                ApprovalRequestAllowedDecisionsEnum.once => Decision.once,
+                ApprovalRequestAllowedDecisionsEnum.timed => Decision.timed,
+                ApprovalRequestAllowedDecisionsEnum.always => Decision.always,
+                _ => Decision.deny,
+              },
+          ]
+        : isSmsContact
+        ? const [Decision.once, Decision.deny]
+        : const [Decision.once, Decision.always, Decision.deny];
+    // A timed approval without a length would not say what it allows.
+    return [
+      for (final d in from)
+        if (d != Decision.deny &&
+            !(d == Decision.timed && timedSeconds == null))
+          d,
+      Decision.deny,
+    ];
+  }
+
+  /// "1 hour", "30 minutes": how long a timed approval lasts.
+  String get timedLength => describeLength(timedSeconds ?? 0);
 }
+
+/// [seconds] in the largest whole unit that fits it exactly.
+String describeLength(int seconds) {
+  String unit(int n, String one) => n == 1 ? '1 $one' : '$n ${one}s';
+  if (seconds > 0 && seconds % 86400 == 0) return unit(seconds ~/ 86400, 'day');
+  if (seconds > 0 && seconds % 3600 == 0) return unit(seconds ~/ 3600, 'hour');
+  if (seconds > 0 && seconds % 60 == 0) return unit(seconds ~/ 60, 'minute');
+  return unit(seconds, 'second');
+}
+
+/// A button's words. "Approve" for an SMS contact: approving permits them
+/// until removed, so "once" would mislead.
+String decisionLabel(ApprovalRequest r, Decision d) => switch (d) {
+  Decision.once => r.isSmsContact ? 'Approve' : 'Approve once',
+  Decision.timed => 'Allow for ${r.timedLength}',
+  Decision.always => 'Always allow',
+  Decision.deny => 'Deny',
+};
