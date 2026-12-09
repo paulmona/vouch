@@ -300,7 +300,9 @@ def test_the_broker_as_it_starts_asks_the_phone_and_makes_no_call_without_an_ans
     Env(tmp_path, api)  # saves the grant in the database the broker will open
     keys = FakeStore()
     monkeypatch.setattr(server, "Bus", lambda *a: pytest.fail("MQTT is off"))
-    monkeypatch.setattr(server.config, "load", lambda: Config({ME: Agent(name="research", uid=ME)}))
+    from credbroker.config import AdminPage
+    # The admin page has its own test (test_admin.py); here it would only take a port.
+    monkeypatch.setattr(server.config, "load", lambda: Config({ME: Agent(name="research", uid=ME)}, admin=AdminPage(enabled=False)))
     monkeypatch.setattr("credbroker.bootstrap.load_secrets", lambda: {})
     monkeypatch.setattr(server.stores, "load", lambda ctx: {"test": keys})
     monkeypatch.setattr(server.config, "DB_PATH", str(tmp_path / "b.db"))

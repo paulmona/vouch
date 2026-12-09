@@ -1,0 +1,410 @@
+"""The admin page's pages: grants, the key picker, the connection test, approvals, the request log.
+
+Every page is made by `admin.page()`, which escapes what is put into it. A
+grant goes through `grants.check` exactly as one from the command line does, and
+is saved with the account that saved it. Nothing here reads a key's value: the
+picker asks the stores for names, and the test asks only whether a key can be read.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import socket
+import ssl
+from datetime import datetime
+from urllib.parse import quote, urlsplit
+
+from . import grants, net
+from .admin import Answer, Form, Request, Safe, page, plain, rows, see
+from .grants import Grant, GrantError
+from .stores import SecretError
+
+log = logging.getLogger("credbroker")
+
+CONNECT_TIMEOUT = 10
+BEARER, API_KEY = "Authorization: Bearer {secret}", "X-Api-Key: {secret}"
+# The two rule presets. Reading is allowed for as long as the owner says on the phone. Anything that
+# changes something is asked about each time unless the owner edits the rule to allow longer.
+READ = {"name": "read", "match": ["GET /**", "HEAD /**"], "longest": "always"}
+WRITE = {"name": "write", "match": ["POST /**", "PUT /**", "PATCH /**", "DELETE /**"], "longest": "once"}
+LONGEST = {"once": "Each call is asked about", "timed": "Up to 1 hour", "always": "Up to always"}
+SPARE_RULES = 2
+NOTHING = Safe("")
+# What the grant form sends, and so what the picker carries through and hands back untouched.
+FIELDS = ("was", "name", "description", "upstream", "ca", "allow_plain_http", "auth", "header", "username", "secret", "agent",
+          "forward", "rules", "pick_as")
+
+
+def _when(ts: str | None) -> str:
+    """A stored time in this machine's own zone."""
+    try:
+        return datetime.fromisoformat(ts).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    except (TypeError, ValueError):
+        return ts or ""
+
+
+def _rule_fields(form: Form) -> list[tuple[str, str, list[str]]]:
+    """The rule rows that have anything in them: (name, longest, match lines)."""
+    out = []
+    for i in sorted({int(m.group(1)) for k, _ in form.pairs if (m := re.fullmatch(r"rule_(?:name|match)_([0-9]{1,3})", k))}):
+        name = form.one(f"rule_name_{i}").strip()
+        match = [line.strip() for line in form.one(f"rule_match_{i}").splitlines() if line.strip()]
+        if name or match:
+            out.append((name, form.one(f"rule_longest_{i}", "once"), match))
+    return out
+
+
+def grant_of(form: Form, resolve=net.lookup) -> Grant:
+    """The grant a form describes, checked as any grant is. GrantError says what to fix."""
+    d: dict = {"upstream": form.one("upstream").strip(), "secret": form.one("secret").strip(), "agents": form.all("agent")}
+    for key in ("description", "ca"):
+        if form.one(key).strip():
+            d[key] = form.one(key).strip()
+    if form.one("allow_plain_http"):
+        d["allow_plain_http"] = True
+    match form.one("auth"):
+        case "bearer":
+            d["header"] = BEARER
+        case "api-key":
+            d["header"] = API_KEY
+        case "basic":
+            d["basic"], d["username"] = True, form.one("username").strip()
+        case "custom":
+            d["header"] = form.one("header").strip()
+        case _:
+            raise GrantError("choose how the key is sent")
+    if forward := [h.strip() for h in form.one("forward").split(",") if h.strip()]:
+        d["forward"] = forward
+    match form.one("rules"):
+        case "read":
+            d["rules"] = [READ]
+        case "readwrite":
+            d["rules"] = [READ, WRITE]
+        case "custom":
+            d["rules"] = [{"name": n, "longest": longest, "match": m} for n, longest, m in _rule_fields(form)]
+        case _:
+            raise GrantError("choose what the agents may call")
+    if not d["agents"]:
+        raise GrantError("tick at least one agent")
+    return grants.check(form.one("name").strip(), d, resolve)
+
+
+def form_of(g: Grant) -> Form:
+    """The form that shows a saved grant, with the presets ticked where the grant is exactly one."""
+    d = g.as_dict()
+    auth = "basic" if g.basic else {BEARER: "bearer", API_KEY: "api-key"}.get(g.header, "custom")
+    preset = "read" if d["rules"] == [READ] else "readwrite" if d["rules"] == [READ, WRITE] else "custom"
+    pairs = [("was", g.name), ("name", g.name), ("description", g.description or ""), ("upstream", g.upstream), ("ca", g.ca or ""),
+             ("auth", auth), ("header", g.header or ""), ("username", g.username or ""), ("secret", g.secret),
+             ("forward", ", ".join(g.forward)), ("rules", preset), *[("agent", a) for a in g.agents]]
+    if g.allow_plain_http:
+        pairs.append(("allow_plain_http", "1"))
+    for i, r in enumerate(g.rules):
+        pairs += [(f"rule_name_{i}", r.name), (f"rule_longest_{i}", r.longest), (f"rule_match_{i}", "\n".join(r.match))]
+    return Form(pairs)
+
+
+def carried(form: Form, without: tuple[str, ...] = ()) -> Safe:
+    """A form's fields as hidden inputs, so that a trip through the picker loses nothing typed."""
+    return rows(page('<input type="hidden" name="{k}" value="{v}">', k=k, v=v) for k, v in form.pairs
+                if (k in FIELDS or k.startswith("rule_")) and k not in without)
+
+
+def test_connection(g: Grant, addresses: list[str]) -> tuple[bool, str]:
+    """Connect to the API and, for https, check its certificate. Nothing is sent: no request, no key."""
+    u = urlsplit(g.upstream)
+    port = u.port or (443 if u.scheme == "https" else 80)
+    if u.scheme == "https" and g.ca and (why := grants.untrusted_file(g.ca, {os.geteuid()})):
+        return False, f"The ca file cannot be trusted: {why}."
+    try:
+        context = ssl.create_default_context(cafile=g.ca) if u.scheme == "https" else None
+    except (OSError, ssl.SSLError):
+        return False, "The ca file is not a certificate file that can be read."
+    last = "no address"
+    for ip in addresses:
+        try:
+            with socket.create_connection((ip, port), CONNECT_TIMEOUT) as sock:
+                if context is None:
+                    return True, f"Connected to {ip} port {port}. Plain http: there is no certificate, and the key will cross the network unencrypted."
+                with context.wrap_socket(sock, server_hostname=u.hostname) as tls:
+                    until = (tls.getpeercert() or {}).get("notAfter", "")
+                    return True, f"Connected to {ip} port {port}. The certificate is valid for {u.hostname}" + (f", until {until}." if until else ".")
+        except ssl.SSLCertVerificationError as e:
+            return False, f"The certificate was not accepted: {e.verify_message}."
+        except (OSError, ssl.SSLError) as e:
+            last = type(e).__name__
+    return False, f"Could not connect to port {port} ({last})."
+
+
+class Pages:
+    def __init__(self, admin):
+        self.a = admin
+        self.routes = {
+            ("GET", "/"): self.home, ("GET", "/grants/new"): self.new, ("GET", "/grants/edit"): self.edit,
+            ("POST", "/grants/form"): self.again, ("POST", "/grants/save"): self.save, ("POST", "/grants/test"): self.test,
+            ("POST", "/grants/remove"): self.remove, ("POST", "/secrets"): self.pick,
+            ("GET", "/approvals"): self.approvals, ("POST", "/approvals/revoke"): self.revoke,
+            ("GET", "/log"): self.requests, ("GET", "/history"): self.history,
+        }
+
+    def _who(self, req: Request) -> str:
+        return f"{req.session.username} (admin page)"
+
+    # --- grants ---
+
+    async def home(self, req: Request) -> Answer:
+        found = self.a.store.api_grants()
+        table = page('<table><tr><th>API</th><th>Address</th><th>Agents</th><th>Rules</th></tr>{rows}</table>', rows=rows(
+            page('<tr><td><a href="/grants/edit?name={link}"><strong>{name}</strong></a><br><span class="note">{about}</span></td>'
+                 "<td>{upstream}</td><td>{agents}</td><td>{rules}</td></tr>",
+                 link=quote(g.name), name=g.name, about=g.description or "", upstream=g.upstream, agents=", ".join(g.agents),
+                 rules=rows(page('{name} <span class="note">({longest})</span><br>', name=r.name, longest=LONGEST[r.longest].lower())
+                            for r in g.rules))
+            for g in found)) if found else page('<p class="note">No grants yet.</p>')
+        note = {"saved": "Saved.", "removed": "Removed."}.get(req.form.one("done"))
+        body = page('<h1>API grants</h1>{note}{table}<p class="actions"><a href="/grants/new"><button type="button">Add a grant</button></a></p>',
+                    note=page('<p class="ok">{n}</p>', n=note) if note else Safe(""), table=table)
+        return Answer(200, self.a.frame("Grants", body, req.session))
+
+    async def new(self, req: Request) -> Answer:
+        return self._form(req, Form([("auth", "bearer"), ("rules", "read")]))
+
+    async def edit(self, req: Request) -> Answer:
+        g = self.a.store.api_grant(req.form.one("name"))
+        if g is None:
+            return plain(404, "No grant of that name.")
+        return self._form(req, form_of(g), note="Saved." if req.form.one("done") == "saved" else "")
+
+    async def again(self, req: Request) -> Answer:
+        """The form as it was sent, shown again: back from the picker, or asking for more rule rows."""
+        form = req.form
+        if form.one("picked"):
+            form = form.but(secret=form.one("picked"))
+        return self._form(req, form)
+
+    def _form(self, req: Request, form: Form, error: str = "", note: str = "", results: Safe = NOTHING, status: int = 200) -> Answer:
+        was = form.one("was")
+        if was and self.a.store.api_grant(was) is None:
+            was = ""
+
+        def text(name: str, label: str, hint: str = "", fixed: bool = False) -> Safe:
+            return page('<label for="{n}">{label}</label><input type="text" id="{n}" name="{n}" value="{v}"{fixed} spellcheck="false" '
+                        'autocomplete="off">{hint}', n=name, label=label, v=form.one(name), fixed=Safe(" readonly") if fixed else Safe(""),
+                        hint=page('<div class="note">{h}</div>', h=hint) if hint else Safe(""))
+
+        def radio(name: str, value: str, label: str) -> Safe:
+            return page('<label class="pick"><input type="radio" name="{n}" value="{v}"{on}> {label}</label>', n=name, v=value,
+                        label=label, on=Safe(" checked") if form.one(name) == value else Safe(""))
+
+        # Those on the grant first, in the grant's own order: saving a grant as it was shown must change nothing.
+        names = list(dict.fromkeys([*form.all("agent"), *self.a.agents]))
+        agents = rows(page('<label class="pick"><input type="checkbox" name="agent" value="{a}"{on}> {a}</label>', a=a,
+                           on=Safe(" checked") if a in form.all("agent") else Safe("")) for a in names)
+        filled = _rule_fields(form)
+        rules = rows(page(
+            '<div class="rule"><label for="rn{i}">Rule name</label><input type="text" id="rn{i}" name="rule_name_{i}" value="{name}">'
+            '<label for="rl{i}">The phone may allow</label><select id="rl{i}" name="rule_longest_{i}">{options}</select>'
+            '<label for="rm{i}">Calls, one on each line</label><textarea id="rm{i}" name="rule_match_{i}" rows="4" spellcheck="false">'
+            "{match}</textarea></div>", i=i, name=name, match="\n".join(match),
+            options=rows(page('<option value="{v}"{on}>{label}</option>', v=v, label=label, on=Safe(" selected") if v == longest else Safe(""))
+                         for v, label in LONGEST.items()))
+            for i, (name, longest, match) in enumerate([*filled, *[("", "once", [])] * SPARE_RULES]))
+        pick_as = rows(page('<option value="{a}"{on}>{a}</option>', a=a, on=Safe(" selected") if a == form.one("pick_as") else Safe(""))
+                       for a in names)
+        body = page(
+            '<h1>{title}</h1>{error}{note}{results}<form method="post" action="/grants/save">'
+            '<input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="was" value="{was}">'
+            "<fieldset><legend>The API</legend>{name}{description}{upstream}{ca}"
+            '<label class="pick"><input type="checkbox" name="allow_plain_http" value="1"{plain}> Allow plain http:// '
+            "(private addresses only; the key then crosses the network unencrypted)</label></fieldset>"
+            "<fieldset><legend>The key</legend>{secret}"
+            '<p class="actions"><span>Pick it, as agent <select name="pick_as">{pick_as}</select></span>'
+            '<button class="quiet" formaction="/secrets" name="at" value="op://">from 1Password</button>'
+            '<button class="quiet" formaction="/secrets" name="at" value="vault://">from Vault</button></p>'
+            "<p><strong>How it is sent</strong></p>{bearer}{apikey}{basic}{username}{custom}{header}</fieldset>"
+            "<fieldset><legend>Who may use it</legend>{agents}{forward}</fieldset>"
+            "<fieldset><legend>What they may call</legend>{read}{readwrite}{customrules}"
+            '<p class="note">For your own rules, each line is a method and a path, like <code>GET /api/v3/movie/*</code>. '
+            "<code>*</code> is one part of the path and <code>**</code> any number of parts.</p>{rules}"
+            '<p><button class="quiet" formaction="/grants/form">More rule rows</button></p></fieldset>'
+            '<p class="actions"><button>Save</button><button class="quiet" formaction="/grants/test">Test connection</button>'
+            '<a href="/"><button type="button" class="quiet">Cancel</button></a></p></form>{remove}',
+            title=f"Grant: {was}" if was else "Add a grant", csrf=req.session.csrf, was=was,
+            error=page('<p class="error">{e}</p>', e=error) if error else Safe(""),
+            note=page('<p class="ok">{n}</p>', n=note) if note else Safe(""), results=results,
+            name=text("name", "Name", "" if was else "What agents call it: lower-case letters, digits, - and _. It cannot be changed later.", bool(was)),
+            description=text("description", "Description", "Shown on the phone, like “Radarr (movies)”."),
+            upstream=text("upstream", "Address", "Like https://radarr.example.com or https://api.example.com/v1."),
+            ca=text("ca", "Certificate file (optional)", "The full path of a CA file on the broker's machine, for an API with a private certificate."),
+            plain=Safe(" checked") if form.one("allow_plain_http") else Safe(""),
+            secret=text("secret", "Where the key is kept", "A reference, never the key itself: op://vault/item/field or vault://mount/path#field."),
+            pick_as=pick_as, bearer=radio("auth", "bearer", "Bearer token (Authorization: Bearer …)"),
+            apikey=radio("auth", "api-key", "X-Api-Key header"), basic=radio("auth", "basic", "Basic, with this user name:"),
+            username=text("username", "User name for Basic"), custom=radio("auth", "custom", "Another header:"),
+            header=text("header", "Header", "Like X-Token: {secret}. The key goes where {secret} is."), agents=agents,
+            forward=text("forward", "Extra headers an agent may send (optional)", "Names, with commas between them."),
+            read=radio("rules", "read", "Read only (GET and HEAD of anything; the phone may allow up to always)"),
+            readwrite=radio("rules", "readwrite", "Read and write (as above, and POST, PUT, PATCH and DELETE, each asked about)"),
+            customrules=radio("rules", "custom", "My own rules, below"), rules=rules,
+            remove=page('<form method="post" action="/grants/remove"><fieldset><legend>Remove this grant</legend>'
+                        '<input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="name" value="{was}">'
+                        '<label class="pick"><input type="checkbox" name="sure" value="yes" required> Yes, remove {was}. '
+                        'Its approvals end with it.</label><p><button class="danger">Remove</button></p></fieldset></form>',
+                        csrf=req.session.csrf, was=was) if was else Safe(""))
+        return Answer(status, self.a.frame(f"Grant {was}" if was else "Add a grant", body, req.session))
+
+    async def _checked(self, req: Request) -> Grant:
+        was = req.form.one("was")
+        g = await asyncio.to_thread(grant_of, req.form)  # looks up the address of a plain-http API
+        if was and was != g.name:
+            raise GrantError("a grant's name cannot be changed. Add a new grant and remove this one")
+        if not was and self.a.store.api_grant(g.name):
+            raise GrantError(f"there is already a grant named {g.name}")
+        return g
+
+    async def save(self, req: Request) -> Answer:
+        try:
+            g = await self._checked(req)
+        except GrantError as e:
+            return self._form(req, req.form, error=f"Not saved: {e}.", status=400)
+        before = self.a.store.api_grant(g.name)
+        change = self.a.store.save_api_grant(g, self._who(req))
+        if change:
+            log.info("admin page: %s %s the grant %s", req.session.username, change, g.name)
+            if before and self.a.secrets and before.secret != g.secret:
+                self.a.secrets.forget(before.secret)
+        return see(f"/grants/edit?name={quote(g.name)}&done=saved")
+
+    async def remove(self, req: Request) -> Answer:
+        name = req.form.one("name")
+        if req.form.one("sure") != "yes":
+            return plain(400, "Tick the box to remove the grant.")
+        before = self.a.store.api_grant(name)
+        if not self.a.store.remove_api_grant(name, self._who(req)):
+            return plain(404, "No grant of that name.")
+        log.info("admin page: %s removed the grant %s", req.session.username, name)
+        if before and self.a.secrets:
+            self.a.secrets.forget(before.secret)
+        return see("/?done=removed")
+
+    async def test(self, req: Request) -> Answer:
+        """Is the API there, is its certificate good, and can each agent's key be read. No call is made
+        to the API and no key is read into view: the page never learns more than yes or no."""
+        try:
+            g = await asyncio.to_thread(grant_of, req.form)
+        except GrantError as e:
+            return self._form(req, req.form, error=f"Not tested: {e}.", status=400)
+        lines: list[tuple[bool, str]] = []
+        host = urlsplit(g.upstream).hostname
+        try:
+            addresses = [host] if net.is_ip(host) else await asyncio.wait_for(asyncio.to_thread(net.lookup, host), CONNECT_TIMEOUT)
+        except (OSError, TimeoutError):
+            addresses = []
+        if not addresses:
+            lines.append((False, f"No address was found for {host}."))
+        else:
+            lines.append(await asyncio.to_thread(test_connection, g, addresses))
+        for agent in g.agents:
+            if self.a.secrets is None:
+                lines.append((False, "The key store is not available to the admin page."))
+                break
+            try:
+                await self.a.secrets.check(agent, g.secret)
+                lines.append((True, f"The key can be read for {agent}."))
+            except SecretError as e:
+                lines.append((False, f"The key cannot be read for {agent}: {e}."))
+        results = page('<ul class="plain">{items}</ul><p class="note">Nothing was sent to the API, and nothing is saved until you press Save.</p>',
+                       items=rows(page('<li class="{c}">{t}</li>', c="ok" if ok else "error", t=t) for ok, t in lines))
+        return self._form(req, req.form, results=results)
+
+    # --- the key picker ---
+
+    async def pick(self, req: Request) -> Answer:
+        form, at = req.form, req.form.one("at")
+        agent = form.one("pick_as")
+        if at == "vault://" and form.one("folder").strip():
+            at = "vault://" + form.one("folder").strip().strip("/") + "/"
+        entries, error = [], ""
+        if self.a.secrets is None:
+            error = "The key store is not available to the admin page."
+        elif at != "vault://":
+            try:
+                entries = await self.a.secrets.browse(agent, at)
+            except SecretError as e:
+                error = str(e)
+        keep = carried(form)
+        ask = page('<label for="folder">Vault mount and folder</label><input type="text" id="folder" name="folder" spellcheck="false" '
+                   'placeholder="secret/apis"><p><button name="at" value="vault://">Look</button></p>') if at.startswith("vault://") else Safe("")
+        items = rows(
+            page('<li><button class="link" formaction="/grants/form" name="picked" value="{ref}">{label}</button> <span class="note">{note}</span></li>',
+                 ref=e.ref, label=e.label, note=e.note) if e.final else
+            page('<li><button class="link" name="at" value="{ref}">{label}</button></li>', ref=e.ref, label=e.label) for e in entries)
+        body = page('<h1>Pick the key</h1><p class="note">Looking in <code>{at}</code>{who}. Names only: no value is read into this page.</p>'
+                    '{error}<form method="post" action="/secrets"><input type="hidden" name="csrf" value="{csrf}">{keep}{ask}'
+                    '<ul class="plain">{items}</ul>{none}<p class="actions"><button class="quiet" formaction="/grants/form">Back to the grant</button></p></form>',
+                    at=at, who=f" as {agent}" if at.startswith("op://") else "", csrf=req.session.csrf, keep=keep, ask=ask, items=items,
+                    error=page('<p class="error">{e}</p>', e=error) if error else Safe(""),
+                    none=page('<p class="note">Nothing here.</p>') if not entries and not error and at != "vault://" else Safe(""))
+        return Answer(200, self.a.frame("Pick the key", body, req.session))
+
+    # --- approvals, the request log, the history ---
+
+    async def approvals(self, req: Request) -> Answer:
+        def button(**fields) -> Safe:
+            return page('<form method="post" action="/approvals/revoke"><input type="hidden" name="csrf" value="{csrf}">{fields}'
+                        '<button class="danger">Revoke</button></form>', csrf=req.session.csrf,
+                        fields=rows(page('<input type="hidden" name="{k}" value="{v}">', k=k, v=v) for k, v in fields.items()))
+        api = rows(page("<tr><td>{agent}</td><td>{api}</td><td>{rule}</td><td>{kind}</td><td>{since}</td><td>{button}</td></tr>",
+                        agent=a["agent"], api=a["api"], rule=a["rule"], since=_when(a["granted_at"]),
+                        kind=f"until {_when(a['expires_at'])}" if a["kind"] == "timed" else "always",
+                        button=button(kind="api", agent=a["agent"], api=a["api"], rule=a["rule"])) for a in self.a.store.api_approvals())
+        logins = rows(page("<tr><td>{agent}</td><td>{title}</td><td>{since}</td><td>{button}</td></tr>", agent=a["agent"],
+                           title=a["login_title"], since=_when(a["granted_at"]),
+                           button=button(kind="login", agent=a["agent"], login=a["login_id"])) for a in self.a.store.approvals())
+        note = "Revoked." if req.form.one("done") == "revoked" else ""
+        body = page('<h1>Approvals in force</h1>{note}<h2>API calls</h2>{api}<h2>Sign-ins</h2>{logins}',
+                    note=page('<p class="ok">{n}</p>', n=note) if note else Safe(""),
+                    api=page("<table><tr><th>Agent</th><th>API</th><th>Rule</th><th>Allowed</th><th>Since</th><th></th></tr>{r}</table>", r=api)
+                    if api else page('<p class="note">None.</p>'),
+                    logins=page("<table><tr><th>Agent</th><th>Login</th><th>Since</th><th></th></tr>{r}</table>", r=logins)
+                    if logins else page('<p class="note">None.</p>'))
+        return Answer(200, self.a.frame("Approvals", body, req.session))
+
+    async def revoke(self, req: Request) -> Answer:
+        f, by = req.form, self._who(req)
+        if f.one("kind") == "api":
+            done = self.a.store.end_api(f.one("agent"), f.one("api"), f.one("rule"), by)
+        elif f.one("kind") == "login":
+            done = self.a.store.revoke(f.one("agent"), f.one("login"), by)
+        else:
+            return plain(400, "Not an approval.")
+        if not done:
+            return plain(404, "That approval is not in force.")
+        log.info("admin page: %s revoked an approval of %s", req.session.username, f.one("agent"))
+        return see("/approvals?done=revoked")
+
+    async def requests(self, req: Request) -> Answer:
+        found = self.a.store.recent_requests(200)
+        table = page("<table><tr><th>When</th><th>Agent</th><th>What</th><th>Answer</th><th>Result</th></tr>{r}</table>", r=rows(
+            page('<tr><td>{when}</td><td>{agent}</td><td>{what}<br><span class="note">{reason}</span></td><td>{decision}</td><td>{result}</td></tr>',
+                 when=_when(r["ts"]), agent=r["agent"], decision=r["decision"] or "", reason=r["reason"] or "",
+                 what=page('{api} / {rule}<br><span class="mono">{method} {path}</span>', api=r["api"], rule=r["rule"], method=r["method"],
+                           path=r["path"]) if r["kind"] == "api_call" else page("Sign in to {site}<br>{title}", site=r["site"], title=r["login_title"] or ""),
+                 result=" ".join(str(x) for x in (r["result"], r["status"]) if x is not None))
+            for r in found)) if found else page('<p class="note">Nothing yet.</p>')
+        body = page('<h1>Requests</h1><p class="note">The last {n}, newest first. A header or a body is never kept.</p>{table}', n=200, table=table)
+        return Answer(200, self.a.frame("Requests", body, req.session))
+
+    async def history(self, req: Request) -> Answer:
+        def shown(d: dict | None) -> Safe:
+            return page("<pre>{t}</pre>", t=json.dumps(d, indent=1, ensure_ascii=False)) if d else Safe("")
+        found = list(reversed(self.a.store.api_grant_changes()))[:200]
+        table = page("<table><tr><th>When</th><th>Who</th><th>Grant</th><th>Before</th><th>After</th></tr>{r}</table>", r=rows(
+            page("<tr><td>{when}</td><td>{who}</td><td>{grant}<br>{change}</td><td>{before}</td><td>{after}</td></tr>", when=_when(c["ts"]),
+                 who=c["actor"], grant=c["grant"], change=c["change"], before=shown(c["before"]), after=shown(c["after"]))
+            for c in found)) if found else page('<p class="note">Nothing yet.</p>')
+        body = page('<h1>Changes to grants</h1><p class="note">Every change, from this page or the command line, newest first.</p>{table}', table=table)
+        return Answer(200, self.a.frame("Changes", body, req.session))

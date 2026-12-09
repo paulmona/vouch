@@ -67,20 +67,29 @@ def _call(addr: str, method: str, path: str, token: str | None = None, body: dic
     return json.loads(raw) if raw else {}
 
 
-def read_kv(addr: str, path: str, creds: Path) -> dict:
-    """One login, one read, and the token is revoked. `creds` holds role_id and secret_id."""
+def _once(addr: str, path: str, creds: Path) -> dict:
+    """One login, one GET, and the token is revoked. `creds` holds role_id and secret_id."""
     login = _call(addr, "POST", "auth/approle/login", body={
         "role_id": (creds / "role_id").read_text().strip(),
         "secret_id": (creds / "secret_id").read_text().strip(),
     })
     token = login["auth"]["client_token"]
     try:
-        return _call(addr, "GET", path, token)["data"]["data"]
+        return _call(addr, "GET", path, token)
     finally:
         try:
             _call(addr, "POST", "auth/token/revoke-self", token)
         except VaultError:
             pass  # it expires on its own within the hour
+
+
+def read_kv(addr: str, path: str, creds: Path) -> dict:
+    return _once(addr, path, creds)["data"]["data"]
+
+
+def list_kv(addr: str, path: str, creds: Path) -> list[str]:
+    """The names under a KV v2 metadata path, e.g. secret/metadata/apis. A folder's name ends with /."""
+    return [k for k in _once(addr, path.rstrip("/") + "?list=true", creds)["data"]["keys"] if isinstance(k, str)]
 
 
 def read(addr: str, path: str, creds: Path) -> dict[str, str]:

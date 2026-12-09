@@ -639,3 +639,126 @@ def test_no_value_reaches_a_log_line_an_error_or_a_repr(caplog):
             assert KEY not in str(e.value) and KEY not in repr(e.value)
     assert KEY not in caplog.text
     assert KEY not in repr(ctx) and KEY not in repr(s) and KEY not in repr(vars(s)["_stores"])
+
+
+# --- listing names, for whoever is choosing a key ---
+
+def test_1password_lists_vaults_items_and_field_names_and_no_value():
+    store, client = op_store()
+    assert run(store.browse("research", "op://")) == [stores.Entry("Agents", "op://Agents")]
+    items = run(store.browse("research", "op://Agents"))
+    assert [(e.label, e.ref, e.final) for e in items] == [("Movies", "op://Agents/Movies", False), ("Twin", "op://Agents/i2", False),
+                                                           ("Twin", "op://Agents/i3", False)]  # no archived item; a shared name by id
+    fields = run(store.browse("research", "op://Agents/Movies"))
+    assert [(e.label, e.ref, e.final) for e in fields] == [("api key", "op://Agents/Movies/api key", True), ("dup", "op://Agents/Movies/f3", True),
+                                                            ("dup", "op://Agents/Movies/f4", True)]  # no field without a value
+    assert KEY not in repr((items, fields))
+    for e in fields[:1]:  # what it offers is a reference the store reads
+        assert run(store.resolve("research", e.ref)) == KEY
+    assert run(store.browse("research", "op://v1/i2")) == []  # by id works too
+    # The lists are the ones calls already keep: looking costs one read of the item and nothing else.
+    assert client.calls.count("vaults.list") == 1 and client.calls.count(("items.list", "v1")) == 1
+
+
+def test_1password_names_that_a_reference_cannot_hold_are_given_by_id():
+    client = FakeOp([{"id": "v1", "title": "With/Slash", "items": [{"id": "i1", "title": " padded ", "fields": [("f1", "", "x"), ("f2", "a/b", "y")]}]},
+                     {"id": "v2", "title": "v1", "items": []}, {"id": "v3", "title": "", "items": []}])
+    store, _ = op_store(client)
+    assert [(e.label, e.ref) for e in run(store.browse("research", "op://"))] == [("v1", "op://v2"), ("v3", "op://v3"), ("With/Slash", "op://v1")]
+    assert [(e.label, e.ref) for e in run(store.browse("research", "op://v1"))] == [(" padded ", "op://v1/i1")]
+    assert [(e.label, e.ref) for e in run(store.browse("research", "op://v1/i1"))] == [("a/b", "op://v1/i1/f2"), ("f1", "op://v1/i1/f1")]
+
+
+@pytest.mark.parametrize("at,code", [("op://a/b/c", "bad_ref"), ("op:///x", "bad_ref"), ("op://a/", "bad_ref"), ("op:// a", "bad_ref"),
+                                     ("op://Nope", "not_found"), ("op://Agents/Nope", "not_found"), ("op://Agents/Twin", "not_found")])
+def test_1password_browse_refuses(at, code):
+    fails(op_store()[0].browse("research", at), code)
+
+
+def test_1password_browse_needs_the_agents_own_account_and_hides_sdk_errors():
+    store, _ = op_store(tokens={"research": "tok-r"})
+    assert "assistant has no 1Password" in fails(store.browse("assistant", "op://"), "denied")
+    store, _ = op_store(FakeOp(op_vaults(), fail=RuntimeError(f"it said {KEY}")))
+    assert KEY not in fails(store.browse("research", "op://Agents"), "unreachable")
+
+
+def test_secrets_browse_picks_the_store_and_says_when_one_cannot_list():
+    class Bare:
+        async def check(self, agent, ref): ...
+        async def resolve(self, agent, ref): ...
+    keys = Secrets({"op": op_store()[0], "bare": Bare()})
+    assert run(keys.browse("research", "op://"))[0].label == "Agents"
+    assert "cannot be listed" in fails(keys.browse("research", "bare://"), "no_store")
+    fails(keys.browse("research", "nope://"), "no_store")
+    fails(keys.browse("research", "no scheme"), "bad_ref")
+
+
+def test_a_store_that_does_not_answer_a_listing_is_given_up_on(monkeypatch):
+    class Slow:
+        async def browse(self, agent, at):
+            await asyncio.sleep(5)
+    monkeypatch.setattr(stores, "STORE_TIMEOUT", 0.05)
+    fails(Secrets({"slow": Slow()}).browse("research", "slow://"), "unreachable")
+
+
+def test_vault_lists_a_folder_and_a_secrets_field_names():
+    asked = []
+
+    def read(addr, path, creds):
+        asked.append(path)
+        return {"key": KEY, "n": 1, "none": "", "b": "x"}
+
+    def names(addr, path, creds):
+        asked.append(path)
+        return ["zeta", "Alpha/", "has space", ".."]
+    s = VaultStore(Context(env={"VAULT_ADDR": "https://vault.example"}), read, names)
+    assert [(e.label, e.ref, e.final) for e in run(s.browse("research", "vault://kv/apis/"))] == [
+        ("Alpha/", "vault://kv/apis/Alpha/", False), ("zeta", "vault://kv/apis/zeta", False)]
+    assert [(e.label, e.ref, e.final) for e in run(s.browse("research", "vault://kv/"))][0] == ("Alpha/", "vault://kv/Alpha/", False)
+    fields = run(s.browse("research", "vault://kv/apis/zeta"))
+    assert [(e.label, e.ref, e.final) for e in fields] == [("b", "vault://kv/apis/zeta#b", True), ("key", "vault://kv/apis/zeta#key", True)]
+    assert asked == ["kv/metadata/apis", "kv/metadata", "kv/data/apis/zeta"] and KEY not in repr(fields)
+    assert VaultStore.parse(fields[1].ref) == ("kv/data/apis/zeta", "key")
+    for bad in ("vault://", "vault://kv", "vault://kv/../x/", "vault://kv/a/..", "vault://kv/a b/", "vault://kv//", "vault://kv/a#b"):
+        fails(s.browse("research", bad), "bad_ref")
+    assert len(asked) == 3
+
+
+@pytest.mark.parametrize("status,code", [(403, "denied"), (404, "not_found"), (500, "unreachable"), (None, "unreachable")])
+def test_vault_listing_errors(status, code):
+    def names(addr, path, creds):
+        raise vault.VaultError("GET x: HTTP", status)
+    fails(VaultStore(Context(env={"VAULT_ADDR": "https://vault.example"}), names=names).browse("research", "vault://kv/apis/"), code)
+    assert "VAULT_ADDR" in fails(VaultStore(Context(env={}), names=names).browse("research", "vault://kv/apis/"), "unreachable")
+
+
+def test_vault_list_against_a_server_logs_in_lists_and_revokes(tmp_path):
+    (tmp_path / "role_id").write_text("r\n")
+    (tmp_path / "secret_id").write_text("s\n")
+
+    class Listing(FakeVault):
+        def _do(self):
+            if self.path == "/v1/kv/metadata/apis?list=true":
+                FakeVault.log.append((self.command, self.path, self.headers.get("X-Vault-Token")))
+                raw = json.dumps({"data": {"keys": ["movies", "more/", 7]}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            else:
+                super()._do()
+        do_GET = do_POST = _do
+    server = HTTPServer(("127.0.0.1", 0), Listing)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    FakeVault.log.clear()
+    try:
+        s = VaultStore(Context(env={"VAULT_ADDR": f"http://127.0.0.1:{server.server_port}", "CREDBROKER_VAULT_CREDS": str(tmp_path)}))
+        assert [e.ref for e in run(s.browse("research", "vault://kv/apis/"))] == ["vault://kv/apis/more/", "vault://kv/apis/movies"]
+        assert FakeVault.log == [("POST", "/v1/auth/approle/login", None), ("GET", "/v1/kv/metadata/apis?list=true", "t-1"),
+                                 ("POST", "/v1/auth/token/revoke-self", "t-1")]
+        assert [e.ref for e in run(s.browse("research", "vault://kv/apis/movies"))] == ["vault://kv/apis/movies#key"]
+        fails(s.browse("research", "vault://kv/nope/"), "not_found")
+        assert FakeVault.log[-1] == ("POST", "/v1/auth/token/revoke-self", "t-1")
+    finally:
+        server.shutdown()
+        server.server_close()

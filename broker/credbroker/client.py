@@ -27,7 +27,8 @@ USAGE = """usage: credbroker whoami
        credbroker revoke <agent> <login title>     (admins)
        credbroker revoke --mine --api <api> <rule name>
        credbroker revoke <agent> --api <api> <rule name>   (admins)
-       credbroker grant ...                        (root: API grants; see credbroker grant)"""
+       credbroker grant ...                        (root: API grants; see credbroker grant)
+       credbroker admin set-password [user name]   (root: the admin page's account)"""
 
 
 def parse(argv: list[str]) -> tuple[str, dict]:
@@ -55,6 +56,12 @@ def main() -> None:
     if sys.argv[1:2] == ["grant"]:
         from .grantcli import main as grant
         return grant(sys.argv[2:])
+    if sys.argv[1:2] == ["admin"]:
+        from .admin import cli
+        try:
+            return print(cli(sys.argv[2:]))
+        except ValueError as e:
+            sys.exit(str(e) if str(e).startswith("usage:") else f"credbroker admin: {e}")
     op, args = parse(sys.argv[1:])
     try:
         resp = call(op, **args)

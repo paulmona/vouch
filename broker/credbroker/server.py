@@ -13,11 +13,13 @@ import logging
 import os
 import re
 import socket
+import ssl
 import struct
 import sys
 import traceback
 
 from . import cdp, config, stores
+from .admin import Admin, read_account
 from .apiapprovals import ApiApprovals
 from .approval import ApprovalError, Decision, Prompt, VouchApprovals
 from .assisted import ASSIST_TTL, Assisted, FieldRefused, type_into
@@ -402,9 +404,22 @@ async def run() -> None:
     proxy = Proxy(agents, store, Secrets(stores.load(Context(tokens=tokens, secrets=secrets))), asking, finished=asking.finished)
     api = await proxy.serve(config.API_SOCKET_PATH)
     log.info("API calls on %s", config.API_SOCKET_PATH)
+    page = None
+    if cfg.admin.enabled:
+        # Where the owner manages API grants. A port that is taken stops the page and nothing else.
+        try:
+            page = await Admin(store, cfg.admin, proxy.secrets, tuple(sorted(a.name for a in agents.values()))).serve()
+            log.info("admin page on %s%s", cfg.admin.listen, "" if read_account() else
+                     ": no account yet, so nobody can sign in. Run: credbroker admin set-password")
+        except (OSError, ssl.SSLError) as e:
+            log.error("the admin page did not start on %s: %s", cfg.admin.listen, type(e).__name__)
     heartbeat = asyncio.create_task(bus.heartbeat()) if bus else None
     async with server, api:
-        await server.serve_forever()
+        try:
+            await server.serve_forever()
+        finally:
+            if page:
+                page.close()
     if heartbeat:
         heartbeat.cancel()
 

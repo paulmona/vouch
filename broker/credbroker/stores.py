@@ -59,6 +59,15 @@ class Context:
     env: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False)
 
 
+@dataclass(frozen=True)
+class Entry:
+    """One line of what a store holds, for whoever is choosing a key: a name, and never a value."""
+    label: str
+    ref: str  # where to look next, or the finished reference when `final`
+    final: bool = False
+    note: str = ""
+
+
 def scheme_of(ref: str) -> str:
     m = re.match(r"([a-z][a-z0-9+.-]*)://", ref) if isinstance(ref, str) else None
     if not m:
@@ -149,6 +158,13 @@ class Secrets:
             self._kept[key] = (self._clock(), value)
             return value
 
+    async def browse(self, agent: str, at: str) -> list[Entry]:
+        """The names under `at` ("op://", "op://Vault", "vault://mount/folder/"), as `agent` sees them."""
+        store = self._store(at)
+        if not hasattr(store, "browse"):
+            raise SecretError("no_store", f"the {scheme_of(at)}:// store cannot be listed. Type the reference instead")
+        return await self._timed(store.browse(agent, at))
+
     def known(self, agent: str, ref: str) -> bool:
         """True while a value read for this agent and reference is still kept: it was readable moments ago."""
         kept = self._kept.get((agent, ref))
@@ -194,8 +210,8 @@ class OnePasswordStore:
             raise SecretError("not_found", f"1Password: more than one {what} is named {name!r}; use its id")
         return named[0]
 
-    async def _read(self, agent: str, ref: str) -> str:
-        vault_name, item_name, field_name = self.parse(ref)
+    async def _item(self, agent: str, vault_name: str | None, item_name: str | None):
+        """The agent's vaults, or the items of one, or one item whole: whichever the names given reach."""
         if agent not in self._tokens:
             raise SecretError("denied", f"{agent} has no 1Password service account")
         try:
@@ -207,23 +223,53 @@ class OnePasswordStore:
                 client = self._clients[agent]
                 if agent not in self._vaults:
                     self._vaults[agent] = await client.vaults.list()
+                if vault_name is None:
+                    return self._vaults[agent]
                 v = self._one(self._vaults[agent], "vault", vault_name)
                 listed = self._items.get((agent, v.id))
                 if not listed or self._clock() - listed[0] >= LIST_TTL:
                     listed = (self._clock(), [o for o in await client.items.list(v.id)
                                               if getattr(o.state, "value", o.state) == "active"])
                     self._items[agent, v.id] = listed
+            if item_name is None:
+                return listed[1]
             try:
                 overview = self._one(listed[1], "item", item_name)
             except SecretError:
                 self._items.pop((agent, v.id), None)  # it may have been added since: look again next time
                 raise
-            item = await client.items.get(v.id, overview.id)
+            return await client.items.get(v.id, overview.id)
         except SecretError:
             raise
         except Exception as e:
             # The SDK's own text is not passed on: nothing says it can never quote what it read.
             raise SecretError("unreachable", f"1Password could not be read: {type(e).__name__}") from None
+
+    @staticmethod
+    def _names(found: list) -> list[tuple[str, str, object]]:
+        """(what to show, what to write in a reference, the thing) for each: its name where that is enough
+        to find it again, and its id where the name is shared, or could not be written in a reference."""
+        titles = [x.title for x in found]
+        ids = {x.id for x in found}
+        return sorted(((x.title or x.id, x.title if x.title and "/" not in x.title and x.title == x.title.strip()
+                        and titles.count(x.title) == 1 and x.title not in ids - {x.id} else x.id, x) for x in found),
+                      key=lambda three: three[0].casefold())
+
+    async def browse(self, agent: str, at: str) -> list[Entry]:
+        """Vaults, then items, then the names of an item's fields. An item is read whole to learn
+        its field names, as 1Password gives no other way, and only the names leave this function."""
+        parts = at.removeprefix("op://").split("/") if at != "op://" else []
+        if not at.startswith("op://") or len(parts) > 2 or not all(p and p == p.strip() for p in parts):
+            raise SecretError("bad_ref", "a 1Password reference is op://<vault>/<item>/<field>")
+        found = await self._item(agent, *parts, *[None] * (2 - len(parts)))
+        if len(parts) < 2:
+            return [Entry(label, f"{at}/{name}" if parts else f"op://{name}") for label, name, _ in self._names(found)]
+        return [Entry(label, f"{at}/{name}", True, str(getattr(getattr(f, "field_type", ""), "value", getattr(f, "field_type", ""))))
+                for label, name, f in self._names([f for f in found.fields if f.value])]
+
+    async def _read(self, agent: str, ref: str) -> str:
+        vault_name, item_name, field_name = self.parse(ref)
+        item = await self._item(agent, vault_name, item_name)
         fields = [f for f in item.fields if f.id == field_name] or [f for f in item.fields if f.title == field_name]
         if len(fields) != 1 or not fields[0].value:
             why = "more than one field is" if len(fields) > 1 else "no field with a value is"
@@ -246,10 +292,14 @@ class VaultStore:
 
     REF = re.compile(r"vault://([A-Za-z0-9_-]+)/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)#([A-Za-z0-9_.-]+)")
 
-    def __init__(self, ctx: Context, read=vault.read_kv):
+    AT = re.compile(r"vault://([A-Za-z0-9_-]+)/((?:[A-Za-z0-9_.-]+/)*)([A-Za-z0-9_.-]+)?")
+    NAME = re.compile(r"[A-Za-z0-9_.-]+")
+
+    def __init__(self, ctx: Context, read=vault.read_kv, names=vault.list_kv):
         self._addr = ctx.env.get("VAULT_ADDR")
         self._creds = Path(ctx.env.get("CREDBROKER_VAULT_CREDS", Path.home() / ".vault-creds"))
         self._read_kv = read
+        self._list_kv = names
 
     @classmethod
     def parse(cls, ref: str) -> tuple[str, str]:
@@ -258,12 +308,11 @@ class VaultStore:
             raise SecretError("bad_ref", "a Vault reference is vault://<mount>/<path>#<field>")
         return f"{m.group(1)}/data/{m.group(2)}", m.group(3)
 
-    async def _read(self, ref: str) -> str:
-        path, name = self.parse(ref)
+    async def _ask(self, call, path: str):
         if not self._addr:
             raise SecretError("unreachable", "Vault is not set up for the broker: VAULT_ADDR is not set")
         try:
-            data = await asyncio.to_thread(self._read_kv, self._addr, path, self._creds)
+            return await asyncio.to_thread(call, self._addr, path, self._creds)
         except vault.VaultError as e:
             if e.status == 404:
                 raise SecretError("not_found", "Vault: no secret at that path") from None
@@ -272,6 +321,25 @@ class VaultStore:
             raise SecretError("unreachable", "Vault could not be read: " + (f"HTTP {e.status}" if e.status else "no answer")) from None
         except (OSError, KeyError, TypeError, ValueError, http.client.HTTPException) as e:
             raise SecretError("unreachable", f"Vault could not be read: {type(e).__name__}") from None
+
+    async def browse(self, agent: str, at: str) -> list[Entry]:
+        """`vault://mount/folder/` lists what is in a folder; `vault://mount/path` the names of a secret's
+        fields. Vault has no list of mounts the broker may be assumed to read, so the mount is typed."""
+        m = self.AT.fullmatch(at)
+        if not m or any(set(part) == {"."} for part in (m.group(2) + (m.group(3) or "")).split("/") if part):
+            raise SecretError("bad_ref", "to look in Vault, give a mount and a folder, like vault://secret/apis/")
+        mount, folder, leaf = m.group(1), m.group(2), m.group(3)
+        if leaf is None:
+            keys = await self._ask(self._list_kv, f"{mount}/metadata/{folder}".rstrip("/"))
+            return [Entry(k, at + k) for k in sorted(keys, key=str.casefold)
+                    if self.NAME.fullmatch(k.removesuffix("/")) and set(k.removesuffix("/")) != {"."}]
+        data = await self._ask(self._read_kv, f"{mount}/data/{folder}{leaf}")
+        return [Entry(k, f"{at}#{k}", True) for k in sorted(data if isinstance(data, dict) else (), key=str.casefold)
+                if isinstance(data[k], str) and data[k] and self.NAME.fullmatch(k)]
+
+    async def _read(self, ref: str) -> str:
+        path, name = self.parse(ref)
+        data = await self._ask(self._read_kv, path)
         value = data.get(name) if isinstance(data, dict) else None
         if not isinstance(value, str) or not value:
             raise SecretError("no_field", f"Vault: the secret has no text field named {name!r}")
