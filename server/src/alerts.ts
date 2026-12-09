@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { GrantChange } from "./detail.ts";
+import { storedGrantChange, type GrantChange } from "./detail.ts";
 import type { Logger } from "./log.ts";
 
 export type Severity = "info" | "warning" | "critical";
@@ -18,7 +18,7 @@ export type NewAlert = Pick<Alert, "alert_id" | "severity" | "title" | "body"> &
 
 interface Row extends Omit<Alert, "grant_change"> { detail: string | null }
 const COLUMNS = "alert_id, severity, title, body, created_at, category, detail";
-const fromRow = ({ detail, ...a }: Row): Alert => detail === null ? a : { ...a, grant_change: JSON.parse(detail) as GrantChange };
+const fromRow = ({ detail, ...a }: Row): Alert => detail === null ? a : { ...a, grant_change: storedGrantChange(detail) };
 
 const RETENTION_MS = 30 * 24 * 3600 * 1000;
 // A caller stuck in a loop must not bury the phone in notifications. Notices have

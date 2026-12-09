@@ -5,7 +5,7 @@ import { requireSignatures, type Limits } from "../auth.ts";
 import type { Alerts } from "../alerts.ts";
 import type { Config } from "../config.ts";
 import type { Approval, Approvals, Kind } from "../approvals.ts";
-import { allowedDecisions, TIMED_SECONDS, type ApiCall, type Decision, type GrantChange } from "../detail.ts";
+import { allowedDecisions, storedGrantChange, TIMED_SECONDS, type ApiCall, type Decision } from "../detail.ts";
 import { supports, type Device, type Devices, type UserAuthBound } from "../devices.ts";
 import type { Heartbeat } from "../heartbeat.ts";
 import type { Logger } from "../log.ts";
@@ -270,7 +270,7 @@ export function requestView(a: Approval, viewer: Device) {
     ...(a.kind === "sms_contact" ? { sms_contact: { phone: a.sms_phone, name: a.sms_name, reason: a.sms_reason } } : {}),
     ...(a.kind === "api_call" ? { timed_seconds: timed, api_call: JSON.parse(a.detail!) as ApiCall,
       allowed_until: a.state === "timed" ? new Date(Date.parse(a.decided_at!) + TIMED_SECONDS * 1000).toISOString() : null } : {}),
-    ...(a.kind === "grant_change" ? { timed_seconds: timed, grant_change: JSON.parse(a.detail!) as GrantChange } : {}) };
+    ...(a.kind === "grant_change" ? { timed_seconds: timed, grant_change: storedGrantChange(a.detail!) } : {}) };
 }
 
 export function deviceView(d: Device, config: Config) {

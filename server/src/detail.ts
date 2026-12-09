@@ -36,6 +36,8 @@ export interface GrantSnapshot {
   secret_ref: string;
   auth: string;
   agents: string[];
+  // Request header names an agent may send through, beyond the few every grant allows.
+  forward: string[];
   rules: GrantRule[];
 }
 
@@ -92,6 +94,7 @@ const snapshotSchema = {
     secret_ref: text(300),
     auth: text(100),
     agents: { type: "array", maxItems: 20, items: text(64) },
+    forward: { type: "array", maxItems: 20, items: { type: "string", pattern: "^[!#$%&'*+.^`|~0-9A-Za-z-]{1,200}$" } },
     rules: { type: "array", maxItems: 20, items: { type: "object", additionalProperties: false,
       required: ["name", "matches", "longest"],
       properties: { name: text(64), matches, longest: { type: "string", enum: ["once", "timed", "always"] } } } },
@@ -153,7 +156,7 @@ export function checkApiCall(b: Partial<ApiCall> & Pick<ApiCall, "title" | "api_
       binary: raw.binary, text: raw.text } } };
 }
 
-type SnapshotIn = Omit<GrantSnapshot, "upstream_host" | "description"> & { description?: string | null };
+type SnapshotIn = Omit<GrantSnapshot, "upstream_host" | "description" | "forward"> & { description?: string | null; forward?: string[] };
 
 function checkSnapshot(side: "before" | "after", s: SnapshotIn): Checked<GrantSnapshot> {
   const at = `grant_change.${side}`;
@@ -177,7 +180,7 @@ function checkSnapshot(side: "before" | "after", s: SnapshotIn): Checked<GrantSn
     if (!oneLine(r.name) || !r.matches.every(oneLine)) return { error: `${at}.rules: each name and match ${PLAIN}` };
   }
   return { value: { description: s.description ?? null, upstream: s.upstream, upstream_host: url.host, secret_ref: s.secret_ref,
-    auth: s.auth, agents: s.agents, rules: s.rules.map((r) => ({ name: r.name, matches: r.matches, longest: r.longest })) } };
+    auth: s.auth, agents: s.agents, forward: s.forward ?? [], rules: s.rules.map((r) => ({ name: r.name, matches: r.matches, longest: r.longest })) } };
 }
 
 // The body has passed grantChangeSchema.
@@ -195,6 +198,13 @@ export function checkGrantChange(b: { change: GrantChange["change"]; grant_name:
     sides[side] = r.value;
   }
   return { value: { change: b.change, grant_name: b.grant_name, ...sides } };
+}
+
+// A change as it was stored. One stored before `forward` was part of a snapshot has none.
+export function storedGrantChange(detail: string): GrantChange {
+  const g = JSON.parse(detail) as GrantChange;
+  for (const s of [g.before, g.after]) if (s) s.forward ??= [];
+  return g;
 }
 
 // The host the key goes to, or went to: every request names one.

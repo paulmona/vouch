@@ -101,6 +101,9 @@ String _v2(ApprovalRequest r) {
       for (final agent in s.agents) {
         b.add('agent', agent);
       }
+      for (final header in s.forward) {
+        b.add('forward', header);
+      }
       for (final rule in s.rules) {
         b
           ..add('rule', rule.name)

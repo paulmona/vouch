@@ -19,6 +19,7 @@ class GrantSnapshot {
     required this.secretRef,
     required this.auth,
     this.agents = const [],
+    this.forward = const [],
     this.rules = const [],
   });
 
@@ -39,6 +40,9 @@ class GrantSnapshot {
   /// The agents that may use the grant.
   List<String> agents;
 
+  /// The names of the request headers an agent may send through to the API, beyond the few every grant allows. Empty for none. Show a change to it: a header can change what a call does.
+  List<String> forward;
+
   List<GrantSnapshotRulesInner> rules;
 
   @override
@@ -51,6 +55,7 @@ class GrantSnapshot {
           other.secretRef == secretRef &&
           other.auth == auth &&
           _deepEquality.equals(other.agents, agents) &&
+          _deepEquality.equals(other.forward, forward) &&
           _deepEquality.equals(other.rules, rules);
 
   @override
@@ -62,11 +67,12 @@ class GrantSnapshot {
       (secretRef.hashCode) +
       (auth.hashCode) +
       (agents.hashCode) +
+      (forward.hashCode) +
       (rules.hashCode);
 
   @override
   String toString() =>
-      'GrantSnapshot[description=$description, upstream=$upstream, upstreamHost=$upstreamHost, secretRef=$secretRef, auth=$auth, agents=$agents, rules=$rules]';
+      'GrantSnapshot[description=$description, upstream=$upstream, upstreamHost=$upstreamHost, secretRef=$secretRef, auth=$auth, agents=$agents, forward=$forward, rules=$rules]';
 
   Map<String, dynamic> toJson() {
     final json = <String, dynamic>{};
@@ -80,6 +86,7 @@ class GrantSnapshot {
     json[r'secret_ref'] = this.secretRef;
     json[r'auth'] = this.auth;
     json[r'agents'] = this.agents;
+    json[r'forward'] = this.forward;
     json[r'rules'] = this.rules;
     return json;
   }
@@ -117,6 +124,10 @@ class GrantSnapshot {
             'Required key "GrantSnapshot[agents]" is missing from JSON.');
         assert(json[r'agents'] != null,
             'Required key "GrantSnapshot[agents]" has a null value in JSON.');
+        assert(json.containsKey(r'forward'),
+            'Required key "GrantSnapshot[forward]" is missing from JSON.');
+        assert(json[r'forward'] != null,
+            'Required key "GrantSnapshot[forward]" has a null value in JSON.');
         assert(json.containsKey(r'rules'),
             'Required key "GrantSnapshot[rules]" is missing from JSON.');
         assert(json[r'rules'] != null,
@@ -132,6 +143,11 @@ class GrantSnapshot {
         auth: mapValueOfType<String>(json, r'auth')!,
         agents: json[r'agents'] is Iterable
             ? (json[r'agents'] as Iterable)
+                .cast<String>()
+                .toList(growable: false)
+            : const [],
+        forward: json[r'forward'] is Iterable
+            ? (json[r'forward'] as Iterable)
                 .cast<String>()
                 .toList(growable: false)
             : const [],
@@ -198,6 +214,7 @@ class GrantSnapshot {
     'secret_ref',
     'auth',
     'agents',
+    'forward',
     'rules',
   };
 }

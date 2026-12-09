@@ -969,7 +969,7 @@ components:
 
     GrantSnapshot:
       type: object
-      required: [description, upstream, upstream_host, secret_ref, auth, agents, rules]
+      required: [description, upstream, upstream_host, secret_ref, auth, agents, forward, rules]
       properties:
         description: { type: [string, "null"], examples: ["Movie library"] }
         upstream: { type: string, description: "The address calls are sent to, as it was typed.", examples: ["https://movies.example.com:7878"] }
@@ -982,6 +982,13 @@ components:
         secret_ref: { type: string, description: "Where the key is read from. A reference, never the key.", examples: ["op://Agents/Movies/api key"] }
         auth: { type: string, description: "How the key is sent.", examples: ["X-Api-Key header"] }
         agents: { type: array, items: { type: string }, description: "The agents that may use the grant.", examples: [["research"]] }
+        forward:
+          type: array
+          items: { type: string }
+          description: >-
+            The names of the request headers an agent may send through to the API, beyond the few every grant allows.
+            Empty for none. Show a change to it: a header can change what a call does.
+          examples: [["If-Match"]]
         rules:
           type: array
           items:
@@ -1040,8 +1047,9 @@ components:
                `after=-`). Otherwise the line `before` (or `after`) with the
                value `present`, then `description`, `upstream`,
                `upstream_host`, `secret_ref`, `auth`, one `agent` line per
-               agent, and for each rule a `rule` line (its name), a `longest`
-               line and one `match` line per entry of `matches`.
+               agent, one `forward` line per entry of `forward`, and for each
+               rule a `rule` line (its name), a `longest` line and one `match`
+               line per entry of `matches`.
 
             The raw body is in the digest although it is one tap away: it is
             what is approved. `allowed_until`, `created_at`, `state` and the
