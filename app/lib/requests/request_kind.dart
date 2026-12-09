@@ -47,11 +47,43 @@ extension RequestKind on ApprovalRequest {
     );
   }
 
+  /// Someone changing a grant: which API an agent may call, and where its
+  /// key is sent.
+  bool get isGrantChange =>
+      kind == ApprovalRequestKindEnum.grantChange && grantChange != null;
+
+  /// "add", "change", "remove".
+  String get grantVerb => switch (grantChange?.change) {
+    GrantChangeChangeEnum.added => 'add',
+    GrantChangeChangeEnum.removed => 'remove',
+    _ => 'change',
+  };
+
+  /// The grant's name as the phone shows it.
+  String get shownGrantName => ShownText.oneLine(grantChange?.grantName ?? '');
+
+  /// The host the grant's key goes to once the change takes effect (or went
+  /// to, for a removal), with its port when it has one.
+  String get shownKeyHost {
+    final s = grantChange?.after ?? grantChange?.before;
+    return s == null ? shownSite : ShownText.host(s.upstreamHost);
+  }
+
+  /// The host the key went to before, when a change moves it elsewhere.
+  String? get shownOldKeyHost {
+    final b = grantChange?.before;
+    final a = grantChange?.after;
+    if (b == null || a == null || b.upstreamHost == a.upstreamHost) return null;
+    return ShownText.host(b.upstreamHost);
+  }
+
   /// "text (204) 555-0150", "sign in to shop.example.com", ...: what
   /// approving allows. Always the number: the agent chooses the name, and
   /// could make it look like another number.
   String get allows => isSmsContact
       ? 'text $shownNumber'
+      : isGrantChange
+      ? '$grantVerb the grant $shownGrantName'
       : isApiCall
       ? 'send $shownEndpoint to $shownApiName'
       : 'sign in to $shownSite';
@@ -95,10 +127,11 @@ String describeLength(int seconds) {
   return unit(seconds, 'second');
 }
 
-/// A button's words. "Approve" for an SMS contact: approving permits them
-/// until removed, so "once" would mislead.
+/// A button's words. "Approve" for an SMS contact, which approving permits
+/// until removed, and a grant change, which it makes: "once" would mislead.
 String decisionLabel(ApprovalRequest r, Decision d) => switch (d) {
-  Decision.once => r.isSmsContact ? 'Approve' : 'Approve once',
+  Decision.once =>
+    r.isSmsContact || r.isGrantChange ? 'Approve' : 'Approve once',
   Decision.timed => 'Allow for ${r.timedLength}',
   Decision.always => 'Always allow',
   Decision.deny => 'Deny',

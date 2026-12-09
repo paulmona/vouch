@@ -48,6 +48,18 @@ class RequestPreviewScreen extends StatelessWidget {
       FakeDecider(),
     ),
     _Scenario(
+      'Grant change, key moved',
+      'grant_change kind: new host with the old one beside it; Approve, Deny',
+      () => SampleRequests.grantChange(),
+      FakeDecider(),
+    ),
+    _Scenario(
+      'Grant change, headers only',
+      'grant_change where only the headers an agent may send change',
+      () => SampleRequests.grantChange(onlyForward: true),
+      FakeDecider(),
+    ),
+    _Scenario(
       'Expiring in 20 s',
       'urgent colour, then expires on its own',
       () => SampleRequests.signIn(remaining: const Duration(seconds: 20)),

@@ -30,6 +30,10 @@ sealed class PushEvent {
         final a? => AlertPush(a),
         _ => null,
       },
+      'notice' => switch (id('alert_id')) {
+        final a? => AlertPush(a, notice: true),
+        _ => null,
+      },
       'sms_updated' => const SmsUpdatedPush(),
       _ => null,
     };
@@ -56,10 +60,12 @@ class HeartbeatPush extends PushEvent {
   final String heartbeatId;
 }
 
-/// Visible notification; details fetched with getAlert.
+/// Visible notification; details fetched with getAlert. A [notice] is
+/// news, such as a grant added, and not a problem.
 class AlertPush extends PushEvent {
-  const AlertPush(this.alertId);
+  const AlertPush(this.alertId, {this.notice = false});
   final String alertId;
+  final bool notice;
 }
 
 /// Texts changed on the server: refetch the SMS screens. Nothing is

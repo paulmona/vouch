@@ -19,7 +19,12 @@ class _Notifier implements RequestNotifier {
   @override
   Future<void> clearRequest(String requestId) async => cleared.add(requestId);
   @override
-  Future<void> showAlert(String alertId, {String? title, String? body}) async {}
+  Future<void> showAlert(
+    String alertId, {
+    String? title,
+    String? body,
+    bool notice = false,
+  }) async {}
 }
 
 class _Receipts implements PushReceipts {

@@ -51,6 +51,7 @@ void main() {
     'long agent name': signIn(agent: 'Research agent ' * 12),
     'text request': SampleRequests.smsContact(now: t0),
     'API call': SampleRequests.apiCall(now: t0),
+    'grant change': SampleRequests.grantChange(now: t0),
   };
 
   // Logical sizes: a small phone and a large one, upright and on its side,

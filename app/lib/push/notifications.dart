@@ -17,8 +17,14 @@ abstract class RequestNotifier {
   /// The request ended elsewhere: take the notification down.
   Future<void> clearRequest(String requestId);
 
-  /// An alert from the server (details come over the API later).
-  Future<void> showAlert(String alertId, {String? title, String? body});
+  /// An alert from the server (details come over the API later). A
+  /// [notice] is news, not a problem, and is worded and filed as such.
+  Future<void> showAlert(
+    String alertId, {
+    String? title,
+    String? body,
+    bool notice = false,
+  });
 }
 
 /// Notifications via flutter_local_notifications: Android channels, or iOS
@@ -35,6 +41,14 @@ class VouchNotifications implements RequestNotifier, ReminderScheduler {
     'Approval requests',
     description: 'An agent is asking for approval. Time-limited.',
     importance: Importance.max,
+  );
+
+  static const noticesChannel = AndroidNotificationChannel(
+    'notices',
+    'Notices',
+    description:
+        'Changes on your Vouch server, such as a grant added. '
+        'Nothing to answer.',
   );
 
   static const alertsChannel = AndroidNotificationChannel(
@@ -86,6 +100,7 @@ class VouchNotifications implements RequestNotifier, ReminderScheduler {
     if (android != null) {
       await android.createNotificationChannel(requestsChannel);
       await android.createNotificationChannel(alertsChannel);
+      await android.createNotificationChannel(noticesChannel);
     }
   }
 
@@ -149,19 +164,32 @@ class VouchNotifications implements RequestNotifier, ReminderScheduler {
       _plugin.cancel(id: notificationId(requestId));
 
   @override
-  Future<void> showAlert(String alertId, {String? title, String? body}) async {
+  Future<void> showAlert(
+    String alertId, {
+    String? title,
+    String? body,
+    bool notice = false,
+  }) async {
+    final channel = notice ? noticesChannel : alertsChannel;
     await _plugin.show(
       id: notificationId('alert:$alertId'),
-      title: title ?? 'Vouch alert',
-      body: body ?? 'Your server reported a problem. Open Vouch for details.',
+      title: title ?? (notice ? 'Vouch notice' : 'Vouch alert'),
+      body:
+          body ??
+          (notice
+              ? 'Something changed on your Vouch server. Open Vouch to see '
+                    'what.'
+              : 'Your server reported a problem. Open Vouch for details.'),
       notificationDetails: NotificationDetails(
         android: AndroidNotificationDetails(
-          alertsChannel.id,
-          alertsChannel.name,
-          channelDescription: alertsChannel.description,
-          importance: Importance.high,
-          priority: Priority.high,
-          category: AndroidNotificationCategory.error,
+          channel.id,
+          channel.name,
+          channelDescription: channel.description,
+          importance: notice ? Importance.defaultImportance : Importance.high,
+          priority: notice ? Priority.defaultPriority : Priority.high,
+          category: notice
+              ? AndroidNotificationCategory.status
+              : AndroidNotificationCategory.error,
         ),
         iOS: const DarwinNotificationDetails(
           threadIdentifier: _alertThread,

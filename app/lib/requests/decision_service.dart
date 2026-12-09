@@ -46,7 +46,11 @@ class DecisionService {
         // Where it applies comes first: the sheet cuts a long line at the
         // end, and the agent picks its own (long) names. For a text that is
         // the number; the contact's name is the agent's and comes second.
-        subtitle: request.isApiCall
+        subtitle: request.isGrantChange
+            ? '${request.grantVerb[0].toUpperCase()}'
+                  '${request.grantVerb.substring(1)} grant '
+                  '${request.shownGrantName}, key to ${request.shownKeyHost}'
+            : request.isApiCall
             ? '${request.shownApiName}: ${request.shownEndpoint}, '
                   'asked by ${request.shownAgent}'
             : request.isSmsContact

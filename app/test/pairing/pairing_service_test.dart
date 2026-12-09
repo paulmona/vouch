@@ -76,7 +76,7 @@ void main() {
       expect(body['push_token'], 'fcm-token');
       expect(body['name'], 'Test phone');
       expect(body['platform'], 'android');
-      expect(body['supports'], ['api_call']);
+      expect(body['supports'], ['api_call', 'grant_change', 'notice']);
       expect(body['public_key'], isNot(body['transport_public_key']));
       expect(body['attestation_chain'], hasLength(2));
       expect(body['transport_attestation_chain'], hasLength(2));
