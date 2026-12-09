@@ -1,5 +1,6 @@
 #!/bin/bash
-# Restrict who on this machine can connect to each agent's Chrome DevTools port.
+# Restrict who on this machine can connect to each agent's Chrome DevTools port,
+# and to each agent's API port on the broker.
 #
 # The DevTools port has no authentication: anything that can open a TCP
 # connection to 127.0.0.1:<port> can drive the browser, and that browser holds
@@ -7,6 +8,12 @@
 # This loads an nftables table that rejects loopback connections to each port
 # in /etc/vouch-browser/ports from everyone but that port's agent and the
 # broker's user.
+#
+# A line may carry a third word: the agent's API port, where the broker takes
+# its API calls over TCP. That port has no login either, and the broker treats
+# whoever connects to it as that agent, so only the agent's own user may
+# connect. A line is "user port" or "user port api-port"; "-" in place of the
+# browser port is an agent with an API port and no browser.
 #
 #   sudo vouch-cdp-guard load     # (re)load the rules from the ports file
 #   sudo vouch-cdp-guard status   # show the loaded table
@@ -34,29 +41,45 @@ say() { echo "cdp-guard: $*"; }
 
 warn() { echo "cdp-guard: $*" >&2; }
 
-# Prints the nftables rules for the ports file, one agent per line: "user port".
+# Prints the nftables rules for the ports file, one agent per line: "user port [api-port]".
 # Returns 1 if any line could not be used as written.
 rules() {
-  local user port uid broker="" n=0 bad=0
+  local user port api uid broker="" n=0 bad=0 p seen=" "
   broker=$(id -u "$BROKER_USER" 2>/dev/null) || warn "no $BROKER_USER user yet: run 'vouch-cdp-guard load' again once the broker is installed"
   echo "table inet $TABLE {"
   echo "  chain output {"
   echo "    type filter hook output priority 0; policy accept;"
-  while read -r user port _; do
+  while read -r user port api _; do
     case "$user" in ''|'#'*) continue ;; esac
-    if ! { [[ $port =~ ^[0-9]+$ ]] && [ "$port" -ge 1024 ] && [ "$port" -le 65535 ]; }; then
-      warn "$PORTS: bad port for $user: $port (line skipped)"
-      bad=1
-      continue
-    fi
+    [ "$port" != - ] || port=""
+    [ -n "$port$api" ] || { warn "$PORTS: no port for $user (line skipped)"; bad=1; continue; }
+    for p in "$port" "$api"; do
+      [ -n "$p" ] || continue
+      if ! { [[ $p =~ ^[0-9]+$ ]] && [ "$p" -ge 1024 ] && [ "$p" -le 65535 ]; }; then
+        warn "$PORTS: bad port for $user: $p (line skipped)"
+        bad=1
+        continue 2
+      fi
+      # The first rule for a port decides. A second line for it would be recorded as enforced and never be.
+      if [[ $seen == *" $p "* ]]; then
+        warn "$PORTS: port $p is listed twice (the line for $user skipped)"
+        bad=1
+        continue 2
+      fi
+    done
+    seen+="${port:+$port }${api:+$api }"
     if uid=$(id -u "$user" 2>/dev/null); then
-      echo "    oifname \"lo\" tcp dport $port meta skuid { $uid${broker:+, $broker} } accept"
+      [ -z "$port" ] || echo "    oifname \"lo\" tcp dport $port meta skuid { $uid${broker:+, $broker} } accept"
+      # The API port: the agent alone. The broker listens there and never connects.
+      [ -z "$api" ] || echo "    oifname \"lo\" tcp dport $api meta skuid { $uid } accept"
       n=$((n + 1))
     else
-      warn "$PORTS: no such user: $user (port $port closed to everyone)"
+      warn "$PORTS: no such user: $user (port ${port:-$api} closed to everyone)"
       bad=1
     fi
-    echo "    oifname \"lo\" tcp dport $port counter reject with tcp reset"
+    for p in $port $api; do
+      echo "    oifname \"lo\" tcp dport $p counter reject with tcp reset"
+    done
   done < "$PORTS"
   echo "  }"
   echo "}"
@@ -77,7 +100,7 @@ load() {
   sed -n 's/.* tcp dport \([0-9]*\) meta skuid { \([0-9]*\)[,} ].*accept$/\1 \2/p' <<<"$text" > "$STATE.new"
   chmod 0644 "$STATE.new"
   mv -f "$STATE.new" "$STATE"
-  say "loaded: $(grep -c ' accept$' <<<"$text") port(s) restricted to their agent${BROKER_USER:+ and $BROKER_USER}"
+  say "loaded: $(grep -c ' accept$' <<<"$text") port(s) restricted to their agent (browser ports to $BROKER_USER too)"
   [ "$bad" = 0 ] || die "some lines in $PORTS were not usable (see above); fix them, then: systemctl restart vouch-cdp-guard"
 }
 

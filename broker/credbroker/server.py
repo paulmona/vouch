@@ -7,6 +7,7 @@ anything the request claims.
 from __future__ import annotations
 
 import asyncio
+import functools
 import grp
 import json
 import logging
@@ -404,6 +405,23 @@ async def run() -> None:
     proxy = Proxy(agents, store, Secrets(stores.load(Context(tokens=tokens, secrets=secrets))), asking, finished=asking.finished)
     api = await proxy.serve(config.API_SOCKET_PATH)
     log.info("API calls on %s", config.API_SOCKET_PATH)
+    # A TCP port for each agent that has one, for clients that cannot use a unix socket.
+    ports = []
+    for a in agents.values():
+        if a.api_port is None:
+            continue
+        covered = functools.partial(cdp.guarded, a.api_port, a.uid, config.GUARD_STATE)
+        try:
+            ports.append(await proxy.serve_port(a, a.api_port, covered))
+        except OSError as e:
+            log.error("%s: API port %d did not start: %s", a.name, a.api_port, type(e).__name__)
+            continue
+        if covered():
+            log.info("%s: API calls on 127.0.0.1:%d", a.name, a.api_port)
+        else:
+            log.error("%s: API port %d is not served: the port guard does not restrict it to this agent (%s). "
+                      "Run: sudo browser/setup %s:<browser port>:%d", a.name, a.api_port, config.GUARD_STATE, a.name, a.api_port)
+            proxy._unguarded.add(a.api_port)
     page = None
     if cfg.admin.enabled:
         # Where the owner manages API grants. A port that is taken stops the page and nothing else.
@@ -418,8 +436,8 @@ async def run() -> None:
         try:
             await server.serve_forever()
         finally:
-            if page:
-                page.close()
+            for listening in (*ports, *([page] if page else [])):
+                listening.close()
     if heartbeat:
         heartbeat.cancel()
 

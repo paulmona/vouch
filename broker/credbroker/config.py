@@ -26,7 +26,7 @@ GUARD_STATE = os.environ.get("CREDBROKER_GUARD_STATE", "/run/vouch-browser/guard
 # `credbroker admin set-password`, read by the broker, and never readable by an agent.
 ADMIN_FILE = os.environ.get("CREDBROKER_ADMIN_FILE", "/etc/credbroker/admin.json")
 
-FIELDS = {"op_token_key": str, "cdp_port": int, "admin": bool}
+FIELDS = {"op_token_key": str, "cdp_port": int, "api_port": int, "admin": bool}
 LEAKCHECK_FIELDS = {"roots": list, "canary_file": str}
 MQTT_FIELDS = {"url": str, "event_topic": str, "status_topic": str, "ha_discovery": bool}
 ADMIN_FIELDS = {"enabled": bool, "listen": str, "tls_cert": str, "tls_key": str, "origin": str}
@@ -39,6 +39,9 @@ class Agent:
     admin: bool = False
     op_token_key: str | None = None
     cdp_port: int | None = None
+    # Where the broker takes this agent's API calls over TCP, on 127.0.0.1. Whoever connects to it is
+    # taken to be this agent, so it is served only while the port guard keeps everyone else off it.
+    api_port: int | None = None
 
 
 @dataclass(frozen=True)
@@ -129,7 +132,21 @@ def load(path: Path = CONFIG_FILE) -> Config:
     mq = _checked(path, "mqtt", table.get("mqtt", {}), MQTT_FIELDS)
     if "url" in mq and not mq["url"].startswith(("mqtt://", "mqtts://")):
         raise ValueError(f"{path}: mqtt.url must start with mqtts:// (TLS) or mqtt://")
-    return Config(agents, Leakcheck(**lc), Mqtt(**mq), _admin(path, _checked(path, "admin", table.get("admin", {}), ADMIN_FIELDS)))
+    page = _admin(path, _checked(path, "admin", table.get("admin", {}), ADMIN_FIELDS))
+    # An API port is an identity. Two agents on one, or one that is also a browser's or the admin page's, is neither's.
+    taken: dict[int, str] = {page.address[1]: "the admin page"} if page.enabled else {}
+    for a in agents.values():
+        if a.cdp_port is not None:
+            taken.setdefault(a.cdp_port, f"agents.{a.name}.cdp_port")
+    for a in agents.values():
+        if a.api_port is None:
+            continue
+        if not 1024 <= a.api_port <= 65535:
+            raise ValueError(f"{path}: agents.{a.name}.api_port must be between 1024 and 65535")
+        if a.api_port in taken:
+            raise ValueError(f"{path}: agents.{a.name}.api_port {a.api_port} is already {taken[a.api_port]}")
+        taken[a.api_port] = f"agents.{a.name}.api_port"
+    return Config(agents, Leakcheck(**lc), Mqtt(**mq), page)
 
 
 def _admin(path: Path, given: dict) -> AdminPage:

@@ -26,7 +26,8 @@ USER_NAME="$(id -un)"
 # that port is restricted to this user and the broker.
 PORT=""
 if [ -r "$PORTS_FILE" ]; then
-  PORT="$(awk -v u="$USER_NAME" '$1 == u { print $2; exit }' "$PORTS_FILE")"
+  # "-" is an agent with an API port and no browser.
+  PORT="$(awk -v u="$USER_NAME" '$1 == u { if ($2 != "-") print $2; exit }' "$PORTS_FILE")"
 fi
 if [ -z "$PORT" ]; then
   echo "chrome-start: no port for $USER_NAME in $PORTS_FILE (add it with: sudo browser/setup $USER_NAME:PORT)" >&2

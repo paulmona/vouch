@@ -36,5 +36,20 @@ def is_ip(host: str) -> bool:
         return False
 
 
+def peer_uid(sock, table: str = "/proc/net/tcp") -> int | None:
+    """The unix user whose socket is the other end of this accepted IPv4 loopback connection, from
+    the kernel's own table of sockets. None when it cannot be told, which is never a yes."""
+    def place(address) -> str:
+        host, port = address[:2]
+        return "".join(f"{int(part):02X}" for part in reversed(host.split("."))) + f":{port:04X}"
+    try:
+        theirs, ours = place(sock.getpeername()), place(sock.getsockname())
+        with open(table) as f:
+            uids = {int(row[7]) for row in map(str.split, f) if len(row) > 7 and row[1] == theirs and row[2] == ours}
+    except (OSError, ValueError):
+        return None
+    return uids.pop() if len(uids) == 1 else None
+
+
 def lookup(host: str) -> list[str]:
     return sorted({info[4][0] for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)})
