@@ -36,6 +36,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import Argon2Error, InvalidHashError
 
 from . import config, grants
+from .grantchanges import Changes
 from .store import Store
 
 log = logging.getLogger("credbroker")
@@ -243,9 +244,12 @@ def plain(status: int, text: str) -> Answer:
 
 class Admin:
     def __init__(self, store: Store, settings: config.AdminPage, keys=None, agents: tuple[str, ...] = (),
-                 clock: Callable[[], float] = time.monotonic, account: Callable[[], tuple[str, str] | None] = read_account):
+                 clock: Callable[[], float] = time.monotonic, account: Callable[[], tuple[str, str] | None] = read_account,
+                 changes: Changes | None = None):
         self.store, self.settings, self._clock, self._account = store, settings, clock, account
         self.secrets, self.agents = keys, tuple(agents)  # `keys` is the stores.Secrets the proxy uses
+        # Every change to a grant is made through this: it tells the phone, or asks it first.
+        self.changes = changes or Changes(store, forget=keys.forget if keys else None)
         self.throttle = Throttle(clock)
         self._sessions: dict[str, Session] = {}
         self._hasher = PasswordHasher()

@@ -21,7 +21,7 @@ class FakeVouch(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
     def __init__(self, path, final="once", polls=2, create_status=202):
         self.final, self.polls, self.create_status = final, polls, create_status
-        self.created, self.waits, self.cancelled, self.alerts = [], [], [], []
+        self.created, self.waits, self.cancelled, self.alerts, self.notices = [], [], [], [], []
         super().__init__(str(path), Handler)
 
 
@@ -45,6 +45,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/alerts":
             s.alerts.append(body)
             return self._send(getattr(s, "alert_status", 202), {"alert_id": body["alert_id"]})
+        if self.path == "/v1/notices":
+            s.notices.append(body)
+            status = getattr(s, "notice_status", 202)
+            return self._send(status, {"notice_id": body["notice_id"]} if status == 202 else {"code": "rate_limited", "message": "no"})
         s.cancelled.append(self.path.split("/")[3])
         self._send(204)
 

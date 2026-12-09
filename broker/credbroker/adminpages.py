@@ -19,6 +19,7 @@ from urllib.parse import quote, urlsplit
 
 from . import grants, net
 from .admin import Answer, Form, Request, Safe, page, plain, rows, see
+from .grantchanges import Dropped
 from .grants import Grant, GrantError
 from .stores import SecretError
 
@@ -164,10 +165,24 @@ class Pages:
                  rules=rows(page('{name} <span class="note">({longest})</span><br>', name=r.name, longest=LONGEST[r.longest].lower())
                             for r in g.rules))
             for g in found)) if found else page('<p class="note">No grants yet.</p>')
-        note = {"saved": "Saved.", "removed": "Removed."}.get(req.form.one("done"))
-        body = page('<h1>API grants</h1>{note}{table}<p class="actions"><a href="/grants/new"><button type="button">Add a grant</button></a></p>',
-                    note=page('<p class="ok">{n}</p>', n=note) if note else Safe(""), table=table)
-        return Answer(200, self.a.frame("Grants", body, req.session))
+        note = {"saved": "Saved.", "removed": "Removed.",
+                "asked": "Not changed yet. Approve the change on your phone."}.get(req.form.one("done"))
+        changes = self.a.changes
+        held = page("<h2>Changes that need the phone</h2><table><tr><th>When</th><th>Grant</th><th>Who</th><th>What happened</th></tr>{r}</table>",
+                    r=rows(page("<tr><td>{when}</td><td>{name}<br>{change}</td><td>{who}</td><td>{state}</td></tr>", when=_when(h.asked_at),
+                                name=h.name, change=h.change, who=h.who,
+                                state={"waiting": "Waiting for approval on the phone. Nothing has changed.", "made": "Approved on the phone, and made.",
+                                       "dropped": f"Not made: {h.note}."}[h.state])
+                           for h in reversed(changes.held))) if changes.held else NOTHING
+        policy = page('<p class="note">The phone is told of each change to a grant: {notify} (<code>notify_grant_changes</code>). '
+                      "A change takes effect only after it is approved on the phone: {require} (<code>require_phone_for_grant_changes</code>). "
+                      "Both are set in the broker's config.toml, under <code>[grants]</code>.</p>",
+                      notify="yes" if changes.policy.notify_grant_changes else "no",
+                      require="yes" if changes.policy.require_phone_for_grant_changes else "no")
+        body = page('<h1>API grants</h1>{note}{table}<p class="actions"><a href="/grants/new"><button type="button">Add a grant</button></a></p>'
+                    "{held}{policy}", note=page('<p class="ok">{n}</p>', n=note) if note else Safe(""), table=table, held=held, policy=policy)
+        # While a change waits, the page asks again by itself, so the answer from the phone shows without a click.
+        return Answer(200, self.a.frame("Grants", body, req.session), headers=(("Refresh", "5; url=/"),) if changes.waiting else ())
 
     async def new(self, req: Request) -> Answer:
         return self._form(req, Form([("auth", "bearer"), ("rules", "read")]))
@@ -270,25 +285,26 @@ class Pages:
             g = await self._checked(req)
         except GrantError as e:
             return self._form(req, req.form, error=f"Not saved: {e}.", status=400)
-        before = self.a.store.api_grant(g.name)
-        change = self.a.store.save_api_grant(g, self._who(req))
+        try:
+            change = await self.a.changes.save(g, self._who(req), wait=False)
+        except Dropped as e:
+            return self._form(req, req.form, error=f"Not saved: {e}.", status=409)
         if change:
-            log.info("admin page: %s %s the grant %s", req.session.username, change, g.name)
-            if before and self.a.secrets and before.secret != g.secret:
-                self.a.secrets.forget(before.secret)
-        return see(f"/grants/edit?name={quote(g.name)}&done=saved")
+            log.info("admin page: %s %s the grant %s", req.session.username, "asked to change" if change == "asked" else change, g.name)
+        return see("/?done=asked" if change == "asked" else f"/grants/edit?name={quote(g.name)}&done=saved")
 
     async def remove(self, req: Request) -> Answer:
         name = req.form.one("name")
         if req.form.one("sure") != "yes":
             return plain(400, "Tick the box to remove the grant.")
-        before = self.a.store.api_grant(name)
-        if not self.a.store.remove_api_grant(name, self._who(req)):
+        try:
+            change = await self.a.changes.remove(name, self._who(req), wait=False)
+        except Dropped as e:
+            return plain(409, f"Not removed: {e}.")
+        if change is None:
             return plain(404, "No grant of that name.")
-        log.info("admin page: %s removed the grant %s", req.session.username, name)
-        if before and self.a.secrets:
-            self.a.secrets.forget(before.secret)
-        return see("/?done=removed")
+        log.info("admin page: %s %s the grant %s", req.session.username, "asked to remove" if change == "asked" else "removed", name)
+        return see(f"/?done={'asked' if change == 'asked' else 'removed'}")
 
     async def test(self, req: Request) -> Answer:
         """Is the API there, is its certificate good, and can each agent's key be read. No call is made

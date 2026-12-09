@@ -207,6 +207,31 @@ restart. `credbroker grant ...` does the same from the command line.
   (`origin`). See `[admin]` in `config.example.toml`. `enabled = false` turns
   the page off.
 
+### Changes to grants reach your phone
+
+The admin page has a password and nothing else. So that a change you did not
+make cannot go unseen, for example a grant pointed at another server to collect
+its key, each grant added, changed or removed sends a notice to the paired
+phones: "Grant changed: Radarr", with where its key now goes. It asks nothing.
+This covers the page and `credbroker grant` alike.
+
+Two settings in `/etc/credbroker/config.toml`, which only root can write. The
+page shows both and cannot change either:
+
+    [grants]
+    notify_grant_changes = true               # the default
+    require_phone_for_grant_changes = false   # the default
+
+With `require_phone_for_grant_changes = true`, a saved change is held and takes
+effect only after you approve it on a phone. Until then the grant is as it was,
+and the proxy never uses the change. Denied, or not answered in five minutes,
+it is dropped, and the page (or the command) says so. A change also needs the
+grant to still be what you were shown when you said yes. On the command line,
+`credbroker grant add` waits for the answer.
+
+If a notice cannot be sent, the change is still made and the broker's log says
+so. Restart the broker after changing either setting.
+
 ## API calls over a TCP port
 
 An agent makes API calls through the broker on the unix socket

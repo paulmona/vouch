@@ -89,3 +89,15 @@ roots = ["/home/*/.claude", "/var/lib/credbroker"]
 # event_topic = "credbroker/events"
 # status_topic = "credbroker/status"
 # ha_discovery = false
+
+# Changes to API grants, from the admin page and from `credbroker grant` alike.
+# Only root can write this file, so neither setting can be changed from the page.
+#
+# [grants]
+# notify_grant_changes = true               # each grant added, changed or removed
+#                                           # sends a notice to the paired phones.
+#                                           # It asks nothing. It is how you learn of
+#                                           # a change you did not make.
+# require_phone_for_grant_changes = false   # true: a change is held and takes effect
+#                                           # only after you approve it on a phone.
+#                                           # Denied or not answered, it is dropped.

@@ -136,6 +136,10 @@ def now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+class Stale(Exception):
+    """The grant is not what the caller last saw, so its change was not made."""
+
+
 class Store:
     def __init__(self, path: Path | str):
         self._db = sqlite3.connect(str(path), isolation_level=None)
@@ -296,11 +300,14 @@ class Store:
         found = self._read_grants("WHERE g.name = ?", (name,))
         return found[0] if found else None
 
-    def save_api_grant(self, g: Grant, actor: str) -> str | None:
-        """Add or replace a grant that grants.check has passed. Returns 'added', 'changed', or None when nothing differs."""
+    def save_api_grant(self, g: Grant, actor: str, was: Grant | None | type[Stale] = Stale) -> str | None:
+        """Add or replace a grant that grants.check has passed. Returns 'added', 'changed', or None when nothing differs.
+        With `was`, raises Stale and changes nothing unless the grant is still that one (None: not there)."""
         self._db.execute("BEGIN IMMEDIATE")
         try:
             before = self.api_grant(g.name)
+            if was is not Stale and before != was:
+                raise Stale(g.name)
             if before == g:
                 self._db.execute("ROLLBACK")
                 return None
@@ -322,10 +329,12 @@ class Store:
             self._db.execute("ROLLBACK")
             raise
 
-    def remove_api_grant(self, name: str, actor: str) -> bool:
+    def remove_api_grant(self, name: str, actor: str, was: Grant | None | type[Stale] = Stale) -> bool:
         self._db.execute("BEGIN IMMEDIATE")
         try:
             before = self.api_grant(name)
+            if was is not Stale and before != was:
+                raise Stale(name)
             if before:
                 self._q("DELETE FROM grants WHERE name = ?", (name,))
                 self._q("INSERT INTO grant_changes (ts, actor, grant_name, change, before) VALUES (?, ?, ?, 'removed', ?)",

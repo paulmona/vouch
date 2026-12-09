@@ -13,6 +13,8 @@ import sys
 from pathlib import Path
 
 from . import config, grants
+from .approval import VouchApprovals
+from .grantchanges import Changes, Dropped
 from .grants import Grant, GrantError, untrusted_file
 from .store import Store
 from .stores import Context, SecretError, Secrets, load
@@ -26,7 +28,10 @@ USAGE = """usage: credbroker grant list
        credbroker grant history [<name>]
 
 A grant is checked before it is saved, and its key must be readable for every
-agent on it. --no-check saves without reading the key or the ca file."""
+agent on it. --no-check saves without reading the key or the ca file.
+
+The owner's phones are told of each change. With require_phone_for_grant_changes
+in the broker's config, a change waits here until it is approved on a phone."""
 
 
 class Refused(Exception):
@@ -83,7 +88,31 @@ async def readable(g: Grant, secrets: Secrets) -> None:
             raise Refused(f"{g.name}: the key cannot be read for {agent}: {e}") from None
 
 
-def run(argv: list[str], store: Store, secrets=default_secrets, stdin=sys.stdin, who: str | None = None) -> list[str]:
+def default_changes(store: Store) -> Changes:
+    """As the broker makes them: the settings from its config, the phone through Vouch's socket."""
+    return Changes(store, VouchApprovals(config.VOUCH_SOCKET), config.load().grants)
+
+
+def _make(store: Store, changes, work, names: list[str]) -> list[str]:
+    """Each change in turn, through grantchanges: the phone is told, or asked first. One that is
+    dropped does not stop the rest, and the command fails so that a script notices."""
+    changes = changes(store)
+    out, dropped = [], False
+    for name in names:
+        if changes.policy.require_phone_for_grant_changes:
+            print(f"{name}: waiting for approval on the phone", file=sys.stderr)
+        try:
+            out.append(f"{name}: {asyncio.run(work(changes, name))}")
+        except Dropped as e:
+            dropped = True
+            out.append(f"{name}: not changed: {e}")
+    if dropped:
+        raise Refused("\n".join(out))
+    return out
+
+
+def run(argv: list[str], store: Store, secrets=default_secrets, stdin=sys.stdin, who: str | None = None,
+        changes=default_changes) -> list[str]:
     """One command. Returns the lines to print; raises Refused with what went wrong."""
     who = who or actor()
     match argv:
@@ -121,14 +150,18 @@ def run(argv: list[str], store: Store, secrets=default_secrets, stdin=sys.stdin,
                     for g in new:
                         await readable(g, vault)
                 asyncio.run(all_readable())
-            out = []
-            for g in new:
-                out.append(f"{g.name}: {store.save_api_grant(g, who) or 'unchanged'}")
-            return out
+            by_name = {g.name: g for g in new}
+
+            async def save(made: Changes, name: str) -> str:
+                return await made.save(by_name[name], who) or "unchanged"
+            return _make(store, changes, save, list(by_name))
         case ["remove", name]:
-            if not store.remove_api_grant(name, who):
+            if not store.api_grant(name):
                 raise Refused(f"no grant named {name}")
-            return [f"{name}: removed"]
+
+            async def remove(made: Changes, name: str) -> str:
+                return await made.remove(name, who) or "unchanged"
+            return _make(store, changes, remove, [name])
         case ["history", *name] if len(name) <= 1:
             return [f"{c['ts']}\t{c['grant']}\t{c['change']}\t{c['actor']}" for c in store.api_grant_changes(*name)]
     raise Refused(USAGE)
