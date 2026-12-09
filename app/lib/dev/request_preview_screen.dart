@@ -30,6 +30,36 @@ class RequestPreviewScreen extends StatelessWidget {
       FakeDecider(),
     ),
     _Scenario(
+      'Pending API call',
+      'api_call kind: once, 1 hour, always; body rows; raw request',
+      () => SampleRequests.apiCall(),
+      FakeDecider(),
+    ),
+    _Scenario(
+      'API call, once only, long body',
+      'rule allows only once; raw view marked as cut',
+      () => SampleRequests.apiCall(
+        allowed: const [
+          ApprovalRequestAllowedDecisionsEnum.once,
+          ApprovalRequestAllowedDecisionsEnum.deny,
+        ],
+        rawTruncated: true,
+      ),
+      FakeDecider(),
+    ),
+    _Scenario(
+      'Grant change, key moved',
+      'grant_change kind: new host with the old one beside it; Approve, Deny',
+      () => SampleRequests.grantChange(),
+      FakeDecider(),
+    ),
+    _Scenario(
+      'Grant change, headers only',
+      'grant_change where only the headers an agent may send change',
+      () => SampleRequests.grantChange(onlyForward: true),
+      FakeDecider(),
+    ),
+    _Scenario(
       'Expiring in 20 s',
       'urgent colour, then expires on its own',
       () => SampleRequests.signIn(remaining: const Duration(seconds: 20)),

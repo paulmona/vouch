@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../alerts/alerts.dart';
 import '../api/cloudflare_access.dart';
 import '../api/vouch_api_client.dart';
+import 'request/grant_change_details.dart';
 
 /// What the server has warned about lately. [focus]: the alert whose
 /// notification was tapped; it is shown first and marked.
@@ -114,11 +115,15 @@ class AlertCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final (IconData icon, Color colour) = switch (alert.severity) {
-      AlertSeverityEnum.critical => (Icons.error, scheme.error),
-      AlertSeverityEnum.warning => (Icons.warning_amber, scheme.tertiary),
-      _ => (Icons.info_outline, scheme.primary),
-    };
+    final notice = alert.category == AlertCategoryEnum.notice;
+    final (IconData icon, Color colour) = notice
+        ? (Icons.campaign_outlined, scheme.primary)
+        : switch (alert.severity) {
+            AlertSeverityEnum.critical => (Icons.error, scheme.error),
+            AlertSeverityEnum.warning => (Icons.warning_amber, scheme.tertiary),
+            _ => (Icons.info_outline, scheme.primary),
+          };
+    final change = alert.grantChange;
     return Card(
       shape: focused
           ? RoundedRectangleBorder(
@@ -136,7 +141,7 @@ class AlertCard extends StatelessWidget {
                 Icon(icon, color: colour, size: 20),
                 const SizedBox(width: 8),
                 Text(
-                  severityLabel(alert.severity),
+                  notice ? 'Notice' : severityLabel(alert.severity),
                   style: theme.textTheme.labelLarge?.copyWith(color: colour),
                 ),
                 const Spacer(),
@@ -152,6 +157,8 @@ class AlertCard extends StatelessWidget {
             Text(alert.shownTitle, style: theme.textTheme.titleMedium),
             const SizedBox(height: 4),
             SelectableText(alert.shownBody, style: theme.textTheme.bodyMedium),
+            // Already in effect: shown so the owner can see exactly what.
+            if (notice && change != null) GrantChangeDetails(change: change),
           ],
         ),
       ),

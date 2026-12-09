@@ -3,11 +3,16 @@ import 'package:vouch_api/api.dart';
 /// What the person chose on the request screen.
 enum Decision {
   once,
+
+  /// This call and later ones under the same rule, for the request's
+  /// `timed_seconds`. API calls only.
+  timed,
   always,
   deny;
 
   DecisionRequestDecisionEnum toApi() => switch (this) {
     Decision.once => DecisionRequestDecisionEnum.once,
+    Decision.timed => DecisionRequestDecisionEnum.timed,
     Decision.always => DecisionRequestDecisionEnum.always,
     Decision.deny => DecisionRequestDecisionEnum.deny,
   };
@@ -15,6 +20,7 @@ enum Decision {
   /// The state a request is in once the server has recorded this decision.
   ApprovalRequestStateEnum toApiState() => switch (this) {
     Decision.once => ApprovalRequestStateEnum.once,
+    Decision.timed => ApprovalRequestStateEnum.timed,
     Decision.always => ApprovalRequestStateEnum.always,
     Decision.deny => ApprovalRequestStateEnum.deny,
   };
@@ -31,7 +37,7 @@ sealed class DecisionOutcome {
 class Approved extends DecisionOutcome {
   const Approved(this.decision);
 
-  /// [Decision.once] or [Decision.always].
+  /// [Decision.once], [Decision.timed] or [Decision.always].
   final Decision decision;
 }
 

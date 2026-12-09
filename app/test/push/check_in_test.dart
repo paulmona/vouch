@@ -26,7 +26,12 @@ class _NoNotifier implements RequestNotifier {
     String? body,
   }) async {}
   @override
-  Future<void> showAlert(String alertId, {String? title, String? body}) async {}
+  Future<void> showAlert(
+    String alertId, {
+    String? title,
+    String? body,
+    bool notice = false,
+  }) async {}
 }
 
 class _Reminders implements ReminderScheduler {
@@ -109,7 +114,7 @@ void main() {
     expect(r.url.toString(), 'http://10.0.0.20:8771/v1/devices/me/checkin');
     expect(
       utf8.decode(r.bodyBytes),
-      '{"heartbeat_id":"hb_0123456789","supports":[]}',
+      '{"heartbeat_id":"hb_0123456789","supports":["api_call","grant_change","notice"]}',
     );
     expect(r.headers[Canonical.headerDevice], 'dev_0123456789');
     expect(k.prompts, isEmpty, reason: 'transport key: no fingerprint');
@@ -160,7 +165,10 @@ void main() {
       }),
     );
     expect(await service.checkIn(), isTrue);
-    expect(utf8.decode(seen!.bodyBytes), '{"heartbeat_id":null,"supports":[]}');
+    expect(
+      utf8.decode(seen!.bodyBytes),
+      '{"heartbeat_id":null,"supports":["api_call","grant_change","notice"]}',
+    );
   });
 
   test(
@@ -183,7 +191,9 @@ void main() {
 
       fail = false;
       expect(await service.checkIn(), isTrue);
-      expect(bodies, ['{"heartbeat_id":"hb_2222222222","supports":[]}']);
+      expect(bodies, [
+        '{"heartbeat_id":"hb_2222222222","supports":["api_call","grant_change","notice"]}',
+      ]);
       expect(prefs.getString(CheckInService.pendingKey), isNull);
     },
   );

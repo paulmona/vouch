@@ -28,7 +28,12 @@ class _Notifier implements RequestNotifier {
     String? body,
   }) async {}
   @override
-  Future<void> showAlert(String alertId, {String? title, String? body}) async {}
+  Future<void> showAlert(
+    String alertId, {
+    String? title,
+    String? body,
+    bool notice = false,
+  }) async {}
 }
 
 class _ThrowingNotifier extends _Notifier {
@@ -190,6 +195,78 @@ void main() {
     }
     expect(titles, ['Approve once', 'Always allow', 'Deny']);
   });
+
+  test('api_call: each approval reaches the server as asked and signed '
+      'over what the card showed', () async {
+    for (final (d, state, title) in [
+      (Decision.once, 'once', 'Approve once'),
+      (Decision.timed, 'timed', 'Allow for 1 hour'),
+      (Decision.always, 'always', 'Always allow'),
+      (Decision.deny, 'deny', 'Deny'),
+    ]) {
+      final call = SampleRequests.apiCall(now: DateTime.utc(2026, 12, 9));
+      final keys = await keysWithBoth();
+      http.Request? seen;
+      final outcome = await DecisionService(
+        keys: keys,
+        paired: paired,
+        notifier: _Notifier(),
+        httpClient: () => MockClient((r) async {
+          seen = r;
+          return http.Response(
+            jsonEncode({
+              ...call.toJson(),
+              'state': state,
+              'decided_at': '2026-12-09T00:01:00Z',
+              'decided_by': 'this_device',
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }),
+      ).decide(call, d);
+      expect(
+        seen!.body,
+        '{"decision":"$state","shown_digest":"${shownDigest(call)}"}',
+      );
+      expect(outcome, d == Decision.deny ? isA<Denied>() : isA<Approved>());
+      expect(keys.prompts.single.title, title);
+      expect(
+        keys.prompts.single.subtitle,
+        'movies: PUT /api/v3/movie/123?moveFiles=false, asked by Scout',
+      );
+    }
+  });
+
+  test(
+    'grant_change: the prompt names the grant and where its key goes',
+    () async {
+      final change = SampleRequests.grantChange(now: DateTime.utc(2026, 12, 9));
+      final keys = await keysWithBoth();
+      await DecisionService(
+        keys: keys,
+        paired: paired,
+        notifier: _Notifier(),
+        httpClient: () => MockClient(
+          (_) async => http.Response(
+            jsonEncode({
+              ...change.toJson(),
+              'state': 'once',
+              'decided_at': '2026-12-09T00:01:00Z',
+              'decided_by': 'this_device',
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          ),
+        ),
+      ).decide(change, Decision.once);
+      expect(keys.prompts.single.title, 'Approve');
+      expect(
+        keys.prompts.single.subtitle,
+        'Change grant movies, key to movies.example.net:7878',
+      );
+    },
+  );
 
   test('the prompt puts the site before a long agent name', () {
     // The fingerprint sheet cuts its subtitle at the end; the agent's own

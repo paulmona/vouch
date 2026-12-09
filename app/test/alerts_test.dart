@@ -174,6 +174,55 @@ void main() {
     expect(find.text('No alerts in the last 30 days.'), findsNothing);
   });
 
+  testWidgets('a grant notice opens to the change it describes', (
+    tester,
+  ) async {
+    final snap = {
+      'description': 'Movie library',
+      'upstream': 'https://movies.example.com:7878',
+      'upstream_host': 'movies.example.com:7878',
+      'secret_ref': 'op://Agents/Movies/api key',
+      'auth': 'X-Api-Key header',
+      'agents': ['research'],
+      'forward': <String>[],
+      'rules': [
+        {
+          'name': 'read',
+          'matches': ['GET /api/v3/**'],
+          'longest': 'timed',
+        },
+      ],
+    };
+    PushService.instance.launchAlert = 'ntc_0123456789';
+    await open(
+      tester,
+      server([
+        {
+          'alert_id': 'ntc_0123456789',
+          'severity': 'info',
+          'category': 'notice',
+          'title': 'Grant added: movies',
+          'body': 'Research can now call movies.',
+          'created_at': '2026-12-09T15:00:00Z',
+          'grant_change': {
+            'change': 'added',
+            'grant_name': 'movies',
+            'before': null,
+            'after': snap,
+          },
+        },
+      ]),
+    );
+    expect(find.text('Notice'), findsOneWidget);
+    expect(find.text('Grant added: movies'), findsOneWidget);
+    expect(find.text('movies.example.com:7878'), findsOneWidget);
+    expect(find.text('op://Agents/Movies/api key'), findsOneWidget);
+    expect(
+      find.text('read: GET /api/v3/** (phone may allow for a time)'),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('no alerts says so', (tester) async {
     await open(tester, server(const []));
     expect(find.text('None in the last 30 days.'), findsOneWidget);

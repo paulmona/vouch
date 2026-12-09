@@ -36,6 +36,10 @@ class FakeKeys:
     def __init__(self):
         self.checks, self.reads, self.forgot, self.fail, self.entries, self.browsed = [], 0, [], {}, [], []
 
+    def shape(self, ref):
+        # The real rule, which asks no store for anything. test:// is the proxy tests' store: any reference will do.
+        Secrets({"op": OnePasswordStore, "vault": VaultStore, "test": object()}).shape(ref)
+
     async def check(self, agent, ref):
         self.checks.append((agent, ref))
         if agent in self.fail:
@@ -388,7 +392,7 @@ def test_a_change_without_the_sessions_token_is_refused(site, caplog):
     other.admin, other.cookies = site.admin, {}
     assert other.sign_in().status == 303  # a second session: its token is good for it, and for nobody else
     posts = {p for m, p in site.admin.routes if m == "POST"} - {"/login"}
-    assert posts == {"/logout", "/grants/form", "/grants/save", "/grants/test", "/grants/remove", "/secrets", "/approvals/revoke"}
+    assert posts == {"/logout", "/grants/form", "/grants/save", "/grants/test", "/grants/remove", "/grants/spec", "/secrets", "/approvals/revoke"}
     forms = {"/grants/remove": {"name": "movies", "sure": "yes"}, "/approvals/revoke": {"kind": "api", "agent": "research", "api": "movies",
                                                                                          "rule": "read"},
              "/grants/save": {**FORM, "name": "other"}}
@@ -695,6 +699,11 @@ def test_a_saved_grant_is_shown_as_the_form_that_makes_it_again(site, g):
     ({"name": "Movies"}, "name"), ({"name": ""}, "name"), ({"upstream": "http://radarr.example.com"}, "https"),
     ({"upstream": "https://user:pw@radarr.example.com"}, "user name or password"), ({"upstream": "https://radarr.example.com/?apikey=x"}, "query"),
     ({"secret": "sk-live-not-a-reference"}, "secret"), ({"secret": ""}, "secret"), ({"auth": ""}, "how the key is sent"),
+    # A reference no store could ever read: the page took one of these (op:// with no field) and every call was then refused.
+    ({"secret": "op://Research/Radarr"}, "a 1Password reference is op://&lt;vault&gt;/&lt;item&gt;/&lt;field&gt;"),
+    ({"secret": "op://Research/Radarr/api key/more"}, "a 1Password reference is"), ({"secret": "op://Research//field"}, "a 1Password reference is"),
+    ({"secret": "vault://hive/apis/radarr"}, "a Vault reference is vault://&lt;mount&gt;/&lt;path&gt;#&lt;field&gt;"),
+    ({"secret": "bitwarden://vault/item"}, "no secret store is installed for bitwarden://"),
     ({"auth": "token"}, "how the key is sent"), ({"auth": "custom", "header": "X-Token"}, "header"),
     ({"auth": "custom", "header": "Host: {secret}"}, "cannot carry the key"), ({"auth": "basic", "username": ""}, "username"),
     ({"rules": ""}, "what the agents may call"), ({"rules": "custom"}, "rules"), ({"rules": "custom", "rule_name_0": "x"}, "match"),
@@ -1108,3 +1117,142 @@ def test_the_command_line_has_the_admin_command(monkeypatch, tmp_path, capsys):
         client.main()
     assert str(e.value) == "credbroker admin: the password must be at least 12 characters"
     assert "admin set-password" in client.USAGE
+
+
+def test_a_reference_is_checked_for_its_shape_without_asking_a_store(site):
+    """Saving reads no key: the shape is all that is checked, and Test connection is what reads."""
+    assert site.post("/grants/save", FORM).status == 303 and site.keys.checks == [] and site.keys.reads == 0
+    keys = Secrets({"op": OnePasswordStore(Context(tokens={}), None, lambda: 0.0)})
+    keys.shape("op://Research/Radarr/api key")
+    for bad, code in (("op://Research/Radarr", "bad_ref"), ("vault://kv/a#k", "no_store"), ("nothing", "bad_ref")):
+        with pytest.raises(SecretError) as e:
+            keys.shape(bad)
+        assert e.value.code == code
+
+
+# --- a phone ---
+
+def test_a_table_names_its_column_in_every_cell():
+    """On a narrow screen a row is shown as a block, and the stylesheet puts the column's name over each value."""
+    t = admin.table(("Agent", "A <b>", ""), [("research", admin.page("<i>{x}</i>", x="a&b"), "x"), ("<script>", "", "")])
+    assert t == ('<table><tr><th>Agent</th><th>A &lt;b&gt;</th><th></th></tr>'
+                 '<tr><td data-label="Agent">research</td><td data-label="A &lt;b&gt;"><i>a&amp;b</i></td><td>x</td></tr>'
+                 '<tr><td data-label="Agent">&lt;script&gt;</td><td data-label="A &lt;b&gt;"></td><td></td></tr></table>')
+    with pytest.raises(ValueError):
+        admin.table(("one",), [("a", "b")])  # a row that does not fit its columns is a mistake, not a page
+
+
+def test_every_page_is_laid_out_for_a_phone(site):
+    css = admin.CSS
+    narrow = css[css.index("@media (max-width: 700px)"):]
+    for rule in ("header { flex-wrap: wrap;", "table, tbody, tr, td { display: block; }", "td[data-label]::before { content: attr(data-label);",
+                 "button { min-height: 44px; }", "font-size: 16px;"):
+        assert rule in narrow and rule not in css[:css.index("@media")], rule  # and a wide screen is as it was
+    site.sign_in()
+    site.store.save_api_grant(MOVIES, "test")
+    site.store.allow_api("research", "movies", MOVIES.rules[0].name, grants.rule_hash(MOVIES, MOVIES.rules[0]), "always", None, "r1")
+    site.store.grant("research", "login1", "Example")
+    site.store.start_api_request("r1", "research", "radarr.example.com", "why", "movies", "read", "GET", "/api")
+    for path, tables in (("/", 1), ("/approvals", 2), ("/log", 1), ("/history", 1)):
+        text = site.get(path).text
+        assert 'name="viewport" content="width=device-width, initial-scale=1"' in text and text.count("<table>") == tables, path
+        cells = re.findall(r"<td( data-label=\"[^\"]+\")?>", text)
+        # Every cell says which column it is in. Only the Revoke button, whose column has no name, does not.
+        assert cells and cells.count("") == text.count('<button class="danger">Revoke</button>') == (2 if path == "/approvals" else 0), path
+    assert "<script" not in site.get("/").text and "script-src" not in dict(admin.HEADERS)["Content-Security-Policy"]  # still no script
+
+
+# --- rules from the API's own description ---
+
+SPEC = {"openapi": "3.0.1", "info": {"title": "Films <b>&"}, "servers": [{"url": "/api/v3"}], "paths": {
+    "/movie": {"get": {"tags": ["Movie"], "summary": "List <script>alert(1)</script>"}, "post": {"tags": ["Movie"]}},
+    "/movie/{id}": {"get": {"tags": ["Movie"]}}, "/movie/lookup": {"get": {"tags": ['Look"up']}},
+    "/config/host": {"get": {"tags": ["Host"], "summary": "Settings"}}, "/calendar": {"get": {"tags": ["Calendar"]}},
+    "/system/status": {"get": {"tags": ["System"]}}, "/queue": {"get": {"tags": ["Queue"]}}}}
+
+
+@pytest.fixture
+def films():
+    from test_openapi import Server
+    s = Server({"/api/v3/openapi.json": (200, {}, json.dumps(SPEC).encode()), "/docs/films.json": (200, {}, json.dumps(SPEC).encode()),
+                "/swagger.json": (200, {}, json.dumps(SPEC).encode()), "/page": (200, {}, b"<html>the admin page of something else</html>")})
+    yield s
+    s.close()
+
+
+def test_a_grants_rules_are_ticked_from_the_apis_description(site, films, caplog):
+    form = {**FORM, "upstream": films.url + "/api/v3", "allow_plain_http": "1", "rules": "read", "spec_url": films.url + "/docs/films.json?x=1"}
+    with caplog.at_level(logging.INFO, logger="credbroker"):
+        a = site.post("/grants/spec", {**form, "spec_do": "url"})
+    assert a.status == 200 and "Loaded the description of Films &lt;b&gt;&amp;." in a.text
+    assert f"paul loaded an API description from {films.url}/docs/films.json" in caplog.text and "x=1" not in caplog.text
+    # The key, and everything else of the grant's, stayed here: the address was sent a bare request.
+    assert [set(h) for _, h in films.seen] == [{"host", "accept", "accept-encoding", "user-agent"}]
+    # A spec's words are text on the page, whatever they hold.
+    assert "<script>alert" not in a.text and "List &lt;script&gt;alert(1)&lt;/script&gt;" in a.text and 'value="r:Look&quot;up"' in a.text
+    assert "may show or change credentials" in a.text and a.text.count('name="spec_pick"') == 7 and 'name="spec_pick" value="w:Movie"' in a.text
+    token = re.search(r'name="spec" value="([^"]+)"', a.text).group(1)
+    assert site.store.api_grants() == []  # loading saves nothing
+
+    ticked = [*form.items(), ("spec", token), ("spec_pick", "r:Movie"), ("spec_pick", "w:Movie"), ("spec_pick", "r:Calendar"), ("spec_do", "rules")]
+    b = site.post("/grants/spec", ticked)
+    assert b.status == 200 and "3 rules made from the ticks" in b.text and site.store.api_grants() == []
+    made = admin.Form([(k, html.unescape(v)) for k, v in re.findall(r'<input type="text" id="rn\d+" name="(rule_name_\d+)" value="([^"]*)"', b.text)])
+    assert [v for _, v in made.pairs] == ["Calendar: read", "Movie: read", "Movie: write", "", ""]
+    assert ">GET /api/v3/movie\nGET /api/v3/movie/*</textarea>" in b.text and ">POST /api/v3/movie</textarea>" in b.text
+    assert 'name="rules" value="custom" checked' in b.text and 'value="r:Movie" checked' in b.text and 'value="r:Host" checked' not in b.text
+    # What a * takes in from another group is said, not left to be found out.
+    assert "also allow 1 calls" in b.text and "<code>GET /api/v3/movie/lookup</code>" in b.text
+
+    rules = [("rule_name_0", "Calendar: read"), ("rule_longest_0", "always"), ("rule_match_0", "GET /api/v3/calendar"),
+             ("rule_name_1", "Movie: write"), ("rule_longest_1", "once"), ("rule_match_1", "POST /api/v3/movie")]
+    saved = site.post("/grants/save", [*{**form, "rules": "custom"}.items(), ("spec", token), *rules])
+    assert saved.status == 303
+    g = site.store.api_grant("movies")
+    assert [(r.name, r.match, r.longest) for r in g.rules] == [("Calendar: read", ("GET /api/v3/calendar",), "always"),
+                                                              ("Movie: write", ("POST /api/v3/movie",), "once")]
+
+
+def test_the_description_is_looked_for_on_the_api_itself(site, films):
+    form = {**FORM, "upstream": films.url + "/api/v3", "allow_plain_http": "1"}
+    a = site.post("/grants/spec", {**form, "spec_do": "api"})
+    assert a.status == 200 and f"from <code>{films.url}/api/v3/openapi.json</code>" in a.text
+    assert all(set(h) == {"host", "accept", "accept-encoding", "user-agent"} for _, h in films.seen)
+    # Held to what a grant's address is held to: plain http only when the owner has said so.
+    b = site.post("/grants/spec", {**form, "allow_plain_http": "", "spec_do": "api"})
+    assert b.status == 400 and "Not loaded: upstream must be https://" in b.text
+    c = site.post("/grants/spec", {**form, "upstream": films.url + "/nothing/here/at/all", "spec_do": "api"})
+    assert c.status == 200 and f"from <code>{films.url}/swagger.json</code>" in c.text  # at the top of the host
+    films.close()
+    d = site.post("/grants/spec", {**form, "spec_do": "api"})
+    assert d.status == 400 and "no description was found in the usual places" in d.text and 'name="spec_pick"' not in d.text
+
+
+def test_an_address_that_is_not_a_description_shows_nothing_of_itself(site, films):
+    """The page cannot be made a way to read what the broker's machine can reach."""
+    for url, why in ((films.url + "/page", "the document is not JSON"), (films.url + "/missing", "the address answered 404"),
+                     ("http://93.184.216.34/x", "plain http:// is only fetched from a private"),
+                     ("http://169.254.169.254/latest/meta-data", "that address is not one the broker will ask"),
+                     ("file:///etc/passwd", "the address must start with https://"), ("", "give the address")):
+        a = site.post("/grants/spec", {**FORM, "spec_url": url, "spec_do": "url"})
+        assert a.status == 400 and f"Not loaded: {why}" in a.text, (url, a.text[:600])
+        assert "admin page of something else" not in a.text and 'name="spec"' not in a.text
+    assert site.store.api_grants() == []
+
+
+def test_ticks_need_a_description_that_is_still_held_and_something_ticked(site, films):
+    form = {**FORM, "spec_url": films.url + "/docs/films.json"}
+    a = site.post("/grants/spec", {**form, "spec": "never-issued", "spec_pick": "r:Movie", "spec_do": "rules"})
+    assert a.status == 400 and "The description is no longer held. Load it again." in a.text and 'id="spec_url"' in a.text
+    tokens = [re.search(r'name="spec" value="([^"]+)"', site.post("/grants/spec", {**form, "spec_do": "url"}).text).group(1)
+              for _ in range(adminpages.MAX_SPECS + 1)]
+    assert len(set(tokens)) == len(tokens) and len(site.admin.pages.specs) == adminpages.MAX_SPECS and tokens[0] not in site.admin.pages.specs
+    held = {**form, "spec": tokens[-1]}
+    none = site.post("/grants/spec", {**held, "spec_do": "rules", "rule_name_0": "mine", "rule_match_0": "GET /mine"})
+    assert none.status == 400 and "No rules were made: nothing was ticked." in none.text and 'value="mine"' in none.text  # the rows are kept
+    by_path = site.post("/grants/spec", {**held, "spec_pick": "r:Movie", "spec_do": "path"})
+    assert by_path.status == 200 and 'value="r:/api/v3/movie"' in by_path.text and "checked> read" not in by_path.text
+    made = site.post("/grants/spec", {**held, "spec_by": "path", "spec_pick": "r:/api/v3/movie", "spec_do": "rules"})
+    assert ">GET /api/v3/movie/**</textarea>" in made.text and "also allow" not in made.text
+    away = site.post("/grants/spec", {**held, "spec_do": "drop", "rule_name_0": "mine", "rule_match_0": "GET /mine"})
+    assert away.status == 200 and 'id="spec_url"' in away.text and 'name="spec_pick"' not in away.text and 'value="mine"' in away.text
