@@ -290,8 +290,9 @@ def test_each_known_answer_lets_the_call_through(tmp_path, api, said):
     assert Env(tmp_path, api, approve=approve).get()[0] == 200 and len(api.requests) == 1
 
 
-def test_the_broker_as_it_starts_denies_every_api_call(tmp_path, api, monkeypatch):
-    """server.run() is the only place the real proxy is built. Whatever it is given there, no call gets out."""
+def test_the_broker_as_it_starts_asks_the_phone_and_makes_no_call_without_an_answer(tmp_path, api, monkeypatch):
+    """server.run() is the only place the real proxy is built. It must be given the approver that asks
+    Vouch, and with nobody there to answer, no call gets out. (Until API 7 this pinned "denies every call".)"""
     import grp
 
     from credbroker import server
@@ -305,6 +306,7 @@ def test_the_broker_as_it_starts_denies_every_api_call(tmp_path, api, monkeypatc
     monkeypatch.setattr(server.config, "DB_PATH", str(tmp_path / "b.db"))
     monkeypatch.setattr(server.config, "SOCKET_PATH", str(tmp_path / "b.sock"))
     monkeypatch.setattr(server.config, "API_SOCKET_PATH", str(tmp_path / "api.sock"))
+    monkeypatch.setattr(server.config, "VOUCH_SOCKET", str(tmp_path / "vouch.sock"))
     monkeypatch.setattr(server.grp, "getgrnam", lambda name: grp.getgrgid(os.getgid()))
     built = []
     real = server.Proxy
@@ -328,11 +330,14 @@ def test_the_broker_as_it_starts_denies_every_api_call(tmp_path, api, monkeypatc
             await task
         return out
     get, post, other, mode = asyncio.run(go())
-    refused(get, 403, "denied")
-    refused(post, 403, "denied")
+    refused(get, 503, "approval_unavailable")   # no Vouch socket in this test: nobody can be asked
+    refused(post, 503, "approval_unavailable")
     refused(other, 403, "no_grant")
     assert api.requests == [] and keys.reads == 0
-    assert len(built) == 1 and built[0].approve is proxy.deny and mode == 0o660
+    from credbroker.apiapprovals import ApiApprovals
+    (p,) = built
+    assert isinstance(p.approve, ApiApprovals) and p._finished == p.approve.finished and mode == 0o660
+    assert p.approve.store is p.store and p.approve.vouch._path == str(tmp_path / "vouch.sock")
 
 
 def test_denied_and_timed_out(tmp_path, api):

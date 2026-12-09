@@ -25,6 +25,8 @@ USAGE = """usage: credbroker whoami
        credbroker approvals [--all]
        credbroker revoke --mine <login title>
        credbroker revoke <agent> <login title>     (admins)
+       credbroker revoke --mine --api <api> <rule name>
+       credbroker revoke <agent> --api <api> <rule name>   (admins)
        credbroker grant ...                        (root: API grants; see credbroker grant)"""
 
 
@@ -36,6 +38,12 @@ def parse(argv: list[str]) -> tuple[str, dict]:
             return "approvals", {}
         case ["approvals", "--all"]:
             return "approvals", {"all": True}
+        case ["revoke", "--mine", "--api", api, *rule] if rule:
+            return "revoke", {"api": api, "rule": " ".join(rule)}
+        case ["revoke", agent, "--api", api, *rule] if rule:
+            return "revoke", {"agent": agent, "api": api, "rule": " ".join(rule)}
+        case ["revoke", *rest] if "--api" in rest:  # an API and no rule: not a login called "--api"
+            sys.exit(USAGE)
         case ["revoke", "--mine", *title] if title:
             return "revoke", {"login": " ".join(title)}
         case ["revoke", agent, *title] if title:

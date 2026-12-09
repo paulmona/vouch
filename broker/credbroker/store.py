@@ -8,7 +8,7 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .grants import NAME, Grant, GrantError, check
+from .grants import NAME, Grant, GrantError, check, rule_hash
 
 log = logging.getLogger("credbroker")
 
@@ -79,9 +79,57 @@ MIGRATIONS = [
     """
     ALTER TABLE grants ADD COLUMN forward TEXT NOT NULL DEFAULT '[]';
     """,
+    # API calls in the request log, and what the owner allowed for longer than one call. SQLite cannot
+    # change a CHECK in place, so `requests` is rebuilt to take the `timed` answer. A path is kept
+    # without its query. No header and no body is ever kept.
+    """
+    CREATE TABLE requests_new (
+      request_id TEXT PRIMARY KEY,
+      ts TEXT NOT NULL,
+      agent TEXT NOT NULL,
+      login_id TEXT,
+      login_title TEXT,
+      site TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      decision TEXT CHECK (decision IN ('once', 'timed', 'always', 'standing', 'deny', 'timeout')),
+      notify_ms INTEGER,
+      decide_ms INTEGER,
+      fill_ms INTEGER,
+      result TEXT,
+      kind TEXT NOT NULL DEFAULT 'sign_in' CHECK (kind IN ('sign_in', 'api_call')),
+      api TEXT,
+      rule TEXT,
+      method TEXT,
+      path TEXT,
+      status INTEGER,
+      CHECK ((kind = 'api_call') = (api IS NOT NULL AND rule IS NOT NULL AND method IS NOT NULL AND path IS NOT NULL))
+    );
+    INSERT INTO requests_new (request_id, ts, agent, login_id, login_title, site, reason, decision, notify_ms, decide_ms,
+                              fill_ms, result)
+      SELECT request_id, ts, agent, login_id, login_title, site, reason, decision, notify_ms, decide_ms, fill_ms, result
+      FROM requests;
+    DROP TABLE requests;
+    ALTER TABLE requests_new RENAME TO requests;
+    CREATE INDEX requests_agent_ts ON requests (agent, ts);
+    CREATE TABLE api_approvals (
+      id INTEGER PRIMARY KEY,
+      agent TEXT NOT NULL,
+      api TEXT NOT NULL,
+      rule TEXT NOT NULL,
+      rule_hash TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('timed', 'always')),
+      granted_at TEXT NOT NULL,
+      expires_at TEXT,
+      request_id TEXT,
+      ended_at TEXT,
+      ended_by TEXT,
+      CHECK ((kind = 'timed') = (expires_at IS NOT NULL))
+    );
+    CREATE UNIQUE INDEX api_approvals_active ON api_approvals (agent, api, rule) WHERE ended_at IS NULL;
+    """,
 ]
 
-OUTCOME_FIELDS = {"login_id", "login_title", "decision", "notify_ms", "decide_ms", "fill_ms", "result"}
+OUTCOME_FIELDS = {"login_id", "login_title", "decision", "notify_ms", "decide_ms", "fill_ms", "result", "status"}
 
 
 def now() -> str:
@@ -110,6 +158,11 @@ class Store:
         self._q("INSERT INTO requests (request_id, ts, agent, site, reason) VALUES (?, ?, ?, ?, ?)",
                 (request_id, now(), agent, site, reason))
         return request_id
+
+    def start_api_request(self, request_id: str, agent: str, site: str, reason: str, api: str, rule: str, method: str,
+                          path: str) -> None:
+        self._q("INSERT INTO requests (request_id, ts, agent, site, reason, kind, api, rule, method, path)"
+                " VALUES (?, ?, ?, ?, ?, 'api_call', ?, ?, ?, ?)", (request_id, now(), agent, site, reason, api, rule, method, path))
 
     def update_request(self, request_id: str, **fields) -> None:
         if bad := set(fields) - OUTCOME_FIELDS:
@@ -155,6 +208,53 @@ class Store:
                                " WHERE agent = ? AND login_id = ? AND revoked_at IS NULL",
                                (now(), by, agent, login_id))
         return cur.rowcount > 0
+
+    # API approvals: what the owner allowed from the phone for an hour, or until revoked
+
+    def api_approval(self, agent: str, api: str, rule: str) -> dict | None:
+        """The one in force for this agent, API and rule, if any. Whether it still holds is the caller's to check."""
+        rows = self._q("SELECT * FROM api_approvals WHERE agent = ? AND api = ? AND rule = ? AND ended_at IS NULL", (agent, api, rule))
+        return dict(rows[0]) if rows else None
+
+    def allow_api(self, agent: str, api: str, rule: str, rule_hash: str, kind: str, expires_at: str | None,
+                  request_id: str) -> None:
+        """Record the owner's answer. It replaces whatever was in force for the same agent, API and rule."""
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            self._q("UPDATE api_approvals SET ended_at = ?, ended_by = 'replaced' WHERE agent = ? AND api = ? AND rule = ?"
+                    " AND ended_at IS NULL", (now(), agent, api, rule))
+            self._q("INSERT INTO api_approvals (agent, api, rule, rule_hash, kind, granted_at, expires_at, request_id)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (agent, api, rule, rule_hash, kind, now(), expires_at, request_id))
+            self._db.execute("COMMIT")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+
+    def end_api(self, agent: str, api: str, rule: str, by: str) -> bool:
+        cur = self._db.execute("UPDATE api_approvals SET ended_at = ?, ended_by = ? WHERE agent = ? AND api = ? AND rule = ?"
+                               " AND ended_at IS NULL", (now(), by, agent, api, rule))
+        return cur.rowcount > 0
+
+    def _end_changed(self, api: str | None = None) -> None:
+        """End every approval whose rule is gone or no longer what was approved, or whose agent is off the grant."""
+        active = (self._q("SELECT * FROM api_approvals WHERE ended_at IS NULL AND api = ?", (api,)) if api
+                  else self._q("SELECT * FROM api_approvals WHERE ended_at IS NULL"))
+        grants = {g.name: g for g in self._read_grants()} if active else {}
+        for a in active:
+            g = grants.get(a["api"])
+            r = next((r for r in g.rules if r.name == a["rule"]), None) if g else None
+            if r is None or a["agent"] not in g.agents or rule_hash(g, r) != a["rule_hash"]:
+                self._q("UPDATE api_approvals SET ended_at = ?, ended_by = 'grant changed' WHERE id = ?", (now(), a["id"]))
+
+    def api_approvals(self, agent: str | None = None, at: datetime | None = None) -> list[dict]:
+        """Those in force now. One that ran out, or whose grant changed, is ended here and not listed."""
+        at = at or datetime.now(UTC)
+        self._end_changed()
+        self._q("UPDATE api_approvals SET ended_at = ?, ended_by = 'expired' WHERE ended_at IS NULL AND expires_at IS NOT NULL"
+                " AND expires_at <= ?", (now(), at.isoformat(timespec="seconds")))
+        sql = "SELECT agent, api, rule, kind, granted_at, expires_at FROM api_approvals WHERE ended_at IS NULL"
+        rows = self._q(sql + " AND agent = ? ORDER BY id", (agent,)) if agent else self._q(sql + " ORDER BY id")
+        return [dict(r) for r in rows]
 
     # API grants
 
@@ -211,6 +311,7 @@ class Store:
             change = "changed" if before else "added"
             self._q("INSERT INTO grant_changes (ts, actor, grant_name, change, before, after) VALUES (?, ?, ?, ?, ?, ?)",
                     (now(), actor, g.name, change, json.dumps(before.as_dict()) if before else None, json.dumps(g.as_dict())))
+            self._end_changed(g.name)  # with the change, not after it: an approval never outlives what was approved
             self._db.execute("COMMIT")
             return change
         except BaseException:
@@ -225,6 +326,7 @@ class Store:
                 self._q("DELETE FROM grants WHERE name = ?", (name,))
                 self._q("INSERT INTO grant_changes (ts, actor, grant_name, change, before) VALUES (?, ?, ?, 'removed', ?)",
                         (now(), actor, name, json.dumps(before.as_dict())))
+                self._end_changed(name)
             self._db.execute("COMMIT")
             return before is not None
         except BaseException:

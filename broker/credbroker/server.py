@@ -18,11 +18,13 @@ import sys
 import traceback
 
 from . import cdp, config, stores
+from .apiapprovals import ApiApprovals
 from .approval import ApprovalError, Decision, Prompt, VouchApprovals
 from .assisted import ASSIST_TTL, Assisted, FieldRefused, type_into
 from .config import Agent
 from .events import Bus
 from .fill import FillFailed, _find, answer_for, fill
+from .grants import NAME
 from .match import NoMatch, choose, parse, site_matches
 from .onepw import AgentVault, Login, OnePasswordError
 from .proxy import Proxy
@@ -279,16 +281,26 @@ class Broker:
                 await self._logins(name)
             except OnePasswordError as e:
                 log.error("%s", e)
-        return {"ok": True, "approvals": self.store.approvals(None if everyone else agent.name)}
+        # `api`: what the owner allowed from the phone for API calls, for an hour or until revoked.
+        return {"ok": True, "approvals": self.store.approvals(None if everyone else agent.name),
+                "api": self.store.api_approvals(None if everyone else agent.name)}
 
     async def revoke(self, agent: Agent, req: dict) -> dict:
         # Revoking only takes access away, so an agent may always give up its own
         # standing approvals. Another agent's needs an admin.
         target, title = req.get("agent", agent.name), req.get("login")
-        if not isinstance(target, str) or not isinstance(title, str):
+        api, rule = req.get("api"), req.get("rule")
+        if not isinstance(target, str) or not (isinstance(title, str) if api is None else
+                                               title is None and isinstance(api, str) and isinstance(rule, str)):
             return {"ok": False, "error": "bad_request"}
         if target != agent.name and not agent.admin:
             return {"ok": False, "error": "not_admin"}
+        if api is not None:
+            # The same for an API: an hour or an "always" given from the phone, for one rule.
+            if not self.store.end_api(target, api, rule, by=agent.name):
+                return {"ok": False, "error": "not_found"}
+            log.info("%s revoked %s's approval for %s, rule %r", agent.name, target, api if NAME.fullmatch(api) else "?", rule[:64])
+            return {"ok": True, "revoked": 1}
         hits = [a for a in self.store.approvals(target) if a["login_title"].casefold() == title.casefold()]
         if not hits:
             return {"ok": False, "error": "not_found"}
@@ -384,9 +396,10 @@ async def run() -> None:
     server = await broker.serve(config.SOCKET_PATH)
     log.info("listening on %s for %s", config.SOCKET_PATH,
              ", ".join(sorted(a.name for a in agents.values())))
-    # API calls. Every one is refused until the broker can ask the phone about them.
+    # API calls. Each is asked about on the phone unless the owner already allowed its rule for longer.
     tokens = {a.name: secrets[a.op_token_key] for a in agents.values() if a.op_token_key in secrets}
-    proxy = Proxy(agents, store, Secrets(stores.load(Context(tokens=tokens, secrets=secrets))))
+    asking = ApiApprovals(store, VouchApprovals(config.VOUCH_SOCKET))
+    proxy = Proxy(agents, store, Secrets(stores.load(Context(tokens=tokens, secrets=secrets))), asking, finished=asking.finished)
     api = await proxy.serve(config.API_SOCKET_PATH)
     log.info("API calls on %s", config.API_SOCKET_PATH)
     heartbeat = asyncio.create_task(bus.heartbeat()) if bus else None
