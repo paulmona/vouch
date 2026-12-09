@@ -5,6 +5,7 @@ import asyncio
 
 from mcp.server.mcpserver import MCPServer
 
+from . import client
 from .client import call
 
 # Sent to the agent when it connects. Without it an agent has the sign-in tools
@@ -29,6 +30,19 @@ They act on your own Chrome on this machine, not on any browser extension or oth
 Sign in only when the task in hand needs that site. After `denied` or `timeout`, stop and tell
 your owner: do not ask again unless they say so.
 If `chrome-start` is missing, the browser is not set up on this machine: tell your owner (browser/README.md).
+
+They also let you call the APIs your owner has granted you (`apis` lists them). The broker adds
+the key to each call and takes it out of the answer: you are never given a key, so do not ask
+for one or look for one. Your owner approves a call on their phone unless they have already
+allowed its rule for an hour or for good.
+- For one call, use `api_call`.
+- From a script, do not use these tools: call the broker itself, which works the same way.
+  On its unix socket (`socket` in `apis`), send plain HTTP with the API's name as the host:
+      curl --unix-socket /run/credbroker/api.sock http://radarr/api/v3/movie
+  Or, if `apis` gives a `port`, on http://127.0.0.1:<port>/<api name>/<path>, for a client
+  that only takes a base URL. Send no key and no Authorization header either way.
+- Say why in the `Vouch-Reason` header (the `reason` field of `api_call`): your owner reads it.
+After a call is denied or not answered, stop and tell your owner: do not ask again unless they say so.
 """
 
 mcp = MCPServer("credbroker", instructions=INSTRUCTIONS)
@@ -104,31 +118,81 @@ async def logins() -> dict:
 
 
 @mcp.tool()
+async def apis() -> dict:
+    """The APIs your owner has granted you, and what you may ask of each.
+
+    Each API has rules. A rule lists the calls it covers as "METHOD /path" lines, where `*` is
+    one path segment and `**` is any number. `longest` is the most your owner can allow from the
+    phone: "once" (asked every time), "timed" (up to an hour) or "always". `approval` is what they
+    have allowed so far: null means the next call under that rule is asked about.
+    A call no rule covers is refused without asking. An empty list means you have no APIs.
+    `socket` and `port` are where a script makes these calls itself: see this server's instructions.
+    No key and no address is shown: you do not need either.
+    """
+    return await _ask("apis")
+
+
+@mcp.tool()
+async def api_call(api: str, method: str, path: str, reason: str, query: str = "", headers: dict[str, str] | None = None,
+                   body: str = "") -> dict:
+    """Make one call to an API your owner has granted you (names from `apis`).
+
+    `method` in capitals, `path` from the API's root ("/api/v3/movie"), `query` without the "?".
+    `body` is text, sent as it is; give its Content-Type in `headers`. `reason` is shown to your
+    owner on the phone with the call: say plainly what it is for.
+    Do not send a key or an Authorization header: the broker adds the key, and you are never given it.
+    Your owner approves on their phone unless they have already allowed the rule; this waits up to
+    5 minutes. The result is the API's own `status`, `headers` and `body` (`body_base64` when it is
+    not text; long answers are cut, and `truncated` says so). When the broker itself refuses, the
+    answer has a `vouch-error` header and its body says why in `error` and `message`. After `denied`
+    or `timeout`, stop and tell your owner.
+    For more than a call or two, or a large answer, write a script that calls the broker itself.
+    """
+    return await asyncio.to_thread(client.api_call, api, method, path, query, headers, body, reason)
+
+
+@mcp.tool()
 async def approvals() -> dict:
-    """Your standing approvals: logins your owner has said you may use without asking them each time."""
+    """What your owner has said you may do without asking them each time.
+
+    `approvals`: logins you may sign in with. `api`: rules of an API you may call, for an hour
+    (`expires_at`) or until it is ended.
+    """
     return await _ask("approvals")
 
 
 @mcp.tool()
-async def revoke_my_approval(login: str) -> dict:
-    """End your own standing approval for a login (title as `approvals` shows it), when your owner asks.
+async def revoke_my_approval(login: str = "", api: str = "", rule: str = "") -> dict:
+    """End one of your own approvals, when your owner asks: a login's, or an API rule's.
 
-    From then on your owner is asked on their phone again each time you sign in with it.
-    A session you already have open on that site stays signed in. You cannot grant a
-    standing approval: only your owner can, on their phone.
+    For a login, pass `login` (title as `approvals` shows it). From then on your owner is asked on
+    their phone again each time you sign in with it. A session you already have open stays signed in.
+    For an API, pass `api` and `rule` (as `approvals` shows them under `api`). The next call under
+    that rule is asked about again.
+    You cannot grant an approval, or make one last longer: only your owner can, on their phone.
     """
+    if api or rule:
+        if login or not (api and rule):
+            return {"ok": False, "error": "bad_request", "message": "pass login, or api and rule together"}
+        return await _ask("revoke", api=api, rule=rule)
     return await _ask("revoke", login=login)
 
 
 async def all_approvals() -> dict:
-    """Every standing approval across all agents: which agent may use which login without
-    asking your owner each time, and since when. For "what can the agents sign in to on their own?"."""
+    """Every standing approval across all agents: which agent may use which login, and which API
+    rule (under `api`), without asking your owner each time, and since when.
+    For "what can the agents do on their own?"."""
     return await _ask("approvals", all=True)
 
 
-async def revoke_approval(agent: str, login: str) -> dict:
-    """End any agent's standing approval for a login (title as `all_approvals` shows it).
-    Revoke only: granting is done by your owner on their phone. Use only when your owner asks."""
+async def revoke_approval(agent: str, login: str = "", api: str = "", rule: str = "") -> dict:
+    """End any agent's approval: for a login (title as `all_approvals` shows it), or for an API rule
+    (`api` and `rule` as shown there). Revoke only: granting is done by your owner on their phone.
+    Use only when your owner asks."""
+    if api or rule:
+        if login or not (api and rule):
+            return {"ok": False, "error": "bad_request", "message": "pass login, or api and rule together"}
+        return await _ask("revoke", agent=agent, api=api, rule=rule)
     return await _ask("revoke", agent=agent, login=login)
 
 
