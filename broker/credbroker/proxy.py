@@ -37,7 +37,7 @@ from urllib.parse import urlsplit
 
 import h11
 
-from . import config, grants
+from . import config, grants, net
 from .approval import _BLANK, _HIDDEN
 from .config import Agent
 from .grants import Grant, PathError, Rule
@@ -522,6 +522,7 @@ class Proxy:
         self._lookup = lookup
         self._fetch = fetch
         self._clock = clock
+        self._unguarded: set[int] = set()  # API ports last seen without the port guard, to say so once
         self._recent: dict[str, collections.deque[float]] = {}  # when each agent's last calls were made
         self._open: dict[int, int] = {}  # connections, by unix user
         self._fetching: dict[str, asyncio.Semaphore] = {}
@@ -685,12 +686,41 @@ class Proxy:
         if agent is None:
             log.warning("api refused: uid %d is not a broker agent", uid)
             return await self._turn_away(reader, writer, _answer(403, "no_grant", "you are not one of the broker's agents"))
+        await self._serve(agent, reader, writer)
+
+    async def handle_port(self, agent: Agent, guarded: Callable[[], bool], peer_uid: Callable[[socket.socket], int | None],
+                          reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """A connection to an agent's TCP port. A port cannot say who is calling, so the port is the
+        identity, and that holds only while nobody else can connect to it. Two things are checked
+        before a byte is read, and a connection that fails either is dropped with no answer: the
+        port guard says it restricts this port to this agent, and the kernel says this connection's
+        other end is a socket of that agent's unix user."""
+        sock = writer.get_extra_info("socket")
+        port = sock.getsockname()[1]
+        if not guarded():
+            if port not in self._unguarded:
+                self._unguarded.add(port)
+                log.error("%s: API port %d is not served: the port guard does not restrict it to this agent (%s). "
+                          "Run: sudo browser/setup %s:<browser port>:%d", agent.name, port, config.GUARD_STATE, agent.name, port)
+            return writer.transport.abort()
+        if port in self._unguarded:
+            self._unguarded.discard(port)
+            log.info("%s: API port %d is restricted by the port guard again, and served", agent.name, port)
+        uid = await asyncio.get_running_loop().run_in_executor(None, peer_uid, sock)
+        if uid != agent.uid:
+            log.error("%s: a connection to API port %d from %s was dropped", agent.name, port,
+                      "a user that could not be told" if uid is None else f"uid {uid}")
+            return writer.transport.abort()
+        await self._serve(agent, reader, writer, by_path=True)
+
+    async def _serve(self, agent: Agent, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, by_path: bool = False) -> None:
+        uid = agent.uid
         if sum(self._open.values()) >= MAX_CONNECTIONS or self._open.get(uid, 0) >= MAX_PER_AGENT:
             log.warning("%s api refused: too many connections open", agent.name)
             return await self._turn_away(reader, writer, _answer(429, "busy", "too many calls at once. Finish some, then ask again"))
         self._open[uid] = self._open.get(uid, 0) + 1
         try:
-            await self._one(agent, reader, writer)
+            await self._one(agent, reader, writer, by_path)
         except (ConnectionError, TimeoutError, h11.ProtocolError, OSError):
             writer.transport.abort()  # gone, or not reading: nothing more is kept for it
         finally:
@@ -723,7 +753,7 @@ class Proxy:
         except TimeoutError:
             pass
 
-    async def _one(self, agent: Agent, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def _one(self, agent: Agent, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, by_path: bool = False) -> None:
         conn = h11.Connection(h11.SERVER, max_incomplete_event_size=MAX_HEAD)
         line, head_only, unread = "?", False, False
         try:
@@ -732,6 +762,8 @@ class Proxy:
             head_only = method == "HEAD"
             headers = [(k.decode("ascii"), v.decode("latin-1")) for k, v in request.headers]
             name = next((v for k, v in headers if k == "host"), "").rsplit(":", 1)[0].lower()
+            if by_path:
+                name, target = self._from_port(writer, name, target, headers)
             # The name goes in the log only if it could be a grant's: anything else is the caller's own text.
             line = f"{name if grants.NAME.fullmatch(name) else '?'} {method[:10]} {target.partition('?')[0][:200]!r}"
             # The grant and the rule first: a request no rule allows does not get its body read.
@@ -770,6 +802,27 @@ class Proxy:
         await asyncio.wait_for(writer.drain(), WRITE_TIMEOUT)
         if unread:  # refused with its body still on the way
             await self._discard(reader)
+
+    @staticmethod
+    def _from_port(writer: asyncio.StreamWriter, host: str, target: str, headers: list[tuple[str, str]]) -> tuple[str, str]:
+        """On a TCP port the API's name is the first part of the path: /radarr/api/v3/movie is
+        /api/v3/movie on radarr. Unlike the socket, a web page can reach a port on this machine through
+        the agent's own browser, which is the agent's user. So a request a browser made for a page
+        is refused, and so is one for any name but this machine's: a name someone else points here
+        would let their page read the answers."""
+        port = writer.get_extra_info("socket").getsockname()[1]
+        asked = next((v for k, v in headers if k == "host"), "").lower()
+        if asked not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            raise Refusal(400, "bad_request", f"call this port as http://127.0.0.1:{port}/<api>/<path>")
+        if any(k in ("origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest") for k, _ in headers):
+            raise Refusal(403, "not_allowed", "this port does not take requests from a web page")
+        if not target.startswith("/"):
+            raise Refusal(400, "bad_request", "ask for a path that starts with the API's name, like /radarr/api/items")
+        name, slash, rest = target[1:].partition("/")
+        if not slash:  # /radarr or /radarr?page=2: the API's own top
+            name, mark, query = name.partition("?")
+            rest = mark + query
+        return name, "/" + rest
 
     async def _while_there(self, reader: asyncio.StreamReader, call):
         """`call`, given up if the agent hangs up first: nobody is left to hand the answer to, and a
@@ -838,6 +891,15 @@ class Proxy:
                 return bytes(body)
             else:
                 raise ConnectionError
+
+    async def serve_port(self, agent: Agent, port: int, guarded: Callable[[], bool],
+                         peer_uid: Callable[[socket.socket], int | None] = net.peer_uid) -> asyncio.AbstractServer:
+        """The same interface for one agent on 127.0.0.1:<port>, and on no other address. The port is
+        taken whether or not the guard covers it yet, so that nobody else can take it; what arrives
+        while it is not covered is dropped unanswered."""
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await self.handle_port(agent, guarded, peer_uid, reader, writer)
+        return await asyncio.start_server(handle, "127.0.0.1", port)
 
     async def serve(self, path: str, group: str | None = config.SOCKET_GROUP) -> asyncio.AbstractServer:
         if os.path.exists(path):

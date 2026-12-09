@@ -207,6 +207,39 @@ restart. `credbroker grant ...` does the same from the command line.
   (`origin`). See `[admin]` in `config.example.toml`. `enabled = false` turns
   the page off.
 
+## API calls over a TCP port
+
+An agent makes API calls through the broker on the unix socket
+`/run/credbroker/api.sock`, with the API's name as the host. Many client
+libraries take only a base URL and cannot use a socket. For those, give the
+agent a port of its own:
+
+    # /etc/credbroker/config.toml
+    [agents.research]
+    cdp_port = 9222
+    api_port = 9322
+
+    sudo browser/setup research:9222:9322    # the port guard, for both ports
+    sudo systemctl restart credbroker
+
+The agent then calls `http://127.0.0.1:9322/<api name>/<path>`: for the grant
+`radarr`, `http://127.0.0.1:9322/radarr/api/v3/movie`. Everything else is as on
+the socket: the same grants, the same prompt on the phone, the same answers.
+
+- **The port is the identity.** A TCP port cannot tell the broker who is
+  calling, so each agent has its own, and whoever connects to it is that agent.
+- **So only that agent may connect.** The port guard
+  ([`browser/`](../browser/README.md)) lets the agent's unix user reach the port
+  and nobody else. The broker serves a port only while the guard's record
+  (`/run/vouch-browser/guarded`) says it is covered. Otherwise a connection is
+  dropped without an answer and the log says why. It also asks the kernel which
+  user owns each connection, and drops any that is not the agent's.
+- **This machine only.** The port listens on `127.0.0.1`.
+- **Not from a web page.** A page in the agent's own browser runs as the agent
+  and could reach the port. A request that carries a browser's `Origin` or
+  `Sec-Fetch-*` headers, or that asks for any host but `127.0.0.1:<port>` or
+  `localhost:<port>`, is refused.
+
 ## Leak check
 
 `credbroker-leakcheck` runs once a day, at 04:30 local time plus a random delay

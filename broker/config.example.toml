@@ -12,6 +12,12 @@
 #                 service account that can read only that vault. An agent
 #                 without this field has no logins.
 #   cdp_port      the agent's Chrome DevTools port, where sign-ins are typed.
+#   api_port      a port on 127.0.0.1 where this agent can make its API calls
+#                 over TCP, for clients that cannot use the unix socket:
+#                 http://127.0.0.1:<port>/<api name>/<path>. One port per agent,
+#                 because whoever connects to it is taken to be that agent. The
+#                 broker serves it only while the port guard restricts it to
+#                 the agent's user: sudo browser/setup <user>:<cdp_port>:<api_port>
 #   admin         true if the agent may list and revoke every agent's standing
 #                 approvals. Default false.
 

@@ -27,6 +27,19 @@ Name each agent's unix user and a port from 9222 up. Use the same ports in the
 broker's `/etc/credbroker/config.toml`. Run it again at any time to add an
 agent or to update; it changes nothing that is already right.
 
+An agent that makes API calls through the broker over TCP has a second port,
+its `api_port` in the broker's config. Give it after the browser port, and the
+guard covers both:
+
+```sh
+sudo browser/setup research:9222:9322   # browser port 9222, API port 9322
+sudo browser/setup reports::9323        # an API port and no browser
+```
+
+An agent's line is replaced by what you give, so name its API port each time
+you run setup for it. Only the agent's own user can connect to its API port;
+the broker serves the port only while the guard covers it.
+
 It installs:
 
 - Google Chrome from Google's own package repository, Xvfb, xauth and fonts;
@@ -55,7 +68,7 @@ on the same machine can.
 `vouch-cdp-guard` loads nftables rules that let only two users connect to each
 agent's port: that agent, and the broker (`credbroker`). Everyone else,
 including another agent, gets a refused connection. It reads
-`/etc/vouch-browser/ports` (one `user port` line per agent, written by
+`/etc/vouch-browser/ports` (one `user port [api-port]` line per agent, written by
 `setup`).
 
 ```sh
