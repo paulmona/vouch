@@ -1,5 +1,6 @@
 """The admin web page: its account, signing in, and that nothing changes without the session's own token."""
 import asyncio
+import hashlib
 import html
 import io
 import json
@@ -1256,3 +1257,13 @@ def test_ticks_need_a_description_that_is_still_held_and_something_ticked(site, 
     assert ">GET /api/v3/movie/**</textarea>" in made.text and "also allow" not in made.text
     away = site.post("/grants/spec", {**held, "spec_do": "drop", "rule_name_0": "mine", "rule_match_0": "GET /mine"})
     assert away.status == 200 and 'id="spec_url"' in away.text and 'name="spec_pick"' not in away.text and 'value="mine"' in away.text
+
+
+def test_a_page_asks_for_the_stylesheet_by_an_address_that_changes_with_it(site, monkeypatch):
+    """The stylesheet is kept for an hour. A phone that had the last release's would show the new page in the old layout."""
+    link = re.search(r'<link rel="stylesheet" href="([^"]+)">', site.get("/").text).group(1)
+    assert re.fullmatch(r"/style\.css\?v=[0-9a-f]{12}", link) and link == admin.STYLE and link in site.get("/login", cookies={}).text
+    a = site.get(link)
+    assert a.status == 200 and a.text == admin.CSS and dict(a.headers)["Cache-Control"] == "max-age=3600"
+    assert admin.STYLE.endswith(hashlib.sha256(admin.CSS.encode()).hexdigest()[:12])
+    assert hashlib.sha256((admin.CSS + " ").encode()).hexdigest()[:12] not in admin.STYLE
