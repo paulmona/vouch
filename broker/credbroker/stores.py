@@ -123,6 +123,13 @@ class Secrets:
         for key in [k for k, lock in self._locks.items() if not lock.locked() and k not in self._kept and k not in self._checked]:
             del self._locks[key]
 
+    def shape(self, ref: str) -> None:
+        """Raises SecretError unless `ref` names an installed store and is written the way that store
+        reads one. Asks no store for anything: a reference that passes may still name nothing."""
+        parse = getattr(self._store(ref), "parse", None)
+        if parse:
+            parse(ref)
+
     async def check(self, agent: str, ref: str) -> None:
         """Raises SecretError unless the key could be read just now. What the store said is remembered
         for a minute, or for a quarter of one if it said no, so that calls which are going to be

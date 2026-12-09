@@ -278,6 +278,10 @@ class Pages:
             raise GrantError("a grant's name cannot be changed. Add a new grant and remove this one")
         if not was and self.a.store.api_grant(g.name):
             raise GrantError(f"there is already a grant named {g.name}")
+        try:
+            self.a.secrets.shape(g.secret)  # a grant whose key can never be read refuses every call
+        except SecretError as e:
+            raise GrantError(f"the key's reference: {e}") from None
         return g
 
     async def save(self, req: Request) -> Answer:

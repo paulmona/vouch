@@ -36,6 +36,10 @@ class FakeKeys:
     def __init__(self):
         self.checks, self.reads, self.forgot, self.fail, self.entries, self.browsed = [], 0, [], {}, [], []
 
+    def shape(self, ref):
+        # The real rule, which asks no store for anything. test:// is the proxy tests' store: any reference will do.
+        Secrets({"op": OnePasswordStore, "vault": VaultStore, "test": object()}).shape(ref)
+
     async def check(self, agent, ref):
         self.checks.append((agent, ref))
         if agent in self.fail:
@@ -695,6 +699,11 @@ def test_a_saved_grant_is_shown_as_the_form_that_makes_it_again(site, g):
     ({"name": "Movies"}, "name"), ({"name": ""}, "name"), ({"upstream": "http://radarr.example.com"}, "https"),
     ({"upstream": "https://user:pw@radarr.example.com"}, "user name or password"), ({"upstream": "https://radarr.example.com/?apikey=x"}, "query"),
     ({"secret": "sk-live-not-a-reference"}, "secret"), ({"secret": ""}, "secret"), ({"auth": ""}, "how the key is sent"),
+    # A reference no store could ever read: the page took one of these (op:// with no field) and every call was then refused.
+    ({"secret": "op://Research/Radarr"}, "a 1Password reference is op://&lt;vault&gt;/&lt;item&gt;/&lt;field&gt;"),
+    ({"secret": "op://Research/Radarr/api key/more"}, "a 1Password reference is"), ({"secret": "op://Research//field"}, "a 1Password reference is"),
+    ({"secret": "vault://hive/apis/radarr"}, "a Vault reference is vault://&lt;mount&gt;/&lt;path&gt;#&lt;field&gt;"),
+    ({"secret": "bitwarden://vault/item"}, "no secret store is installed for bitwarden://"),
     ({"auth": "token"}, "how the key is sent"), ({"auth": "custom", "header": "X-Token"}, "header"),
     ({"auth": "custom", "header": "Host: {secret}"}, "cannot carry the key"), ({"auth": "basic", "username": ""}, "username"),
     ({"rules": ""}, "what the agents may call"), ({"rules": "custom"}, "rules"), ({"rules": "custom", "rule_name_0": "x"}, "match"),
@@ -1108,3 +1117,14 @@ def test_the_command_line_has_the_admin_command(monkeypatch, tmp_path, capsys):
         client.main()
     assert str(e.value) == "credbroker admin: the password must be at least 12 characters"
     assert "admin set-password" in client.USAGE
+
+
+def test_a_reference_is_checked_for_its_shape_without_asking_a_store(site):
+    """Saving reads no key: the shape is all that is checked, and Test connection is what reads."""
+    assert site.post("/grants/save", FORM).status == 303 and site.keys.checks == [] and site.keys.reads == 0
+    keys = Secrets({"op": OnePasswordStore(Context(tokens={}), None, lambda: 0.0)})
+    keys.shape("op://Research/Radarr/api key")
+    for bad, code in (("op://Research/Radarr", "bad_ref"), ("vault://kv/a#k", "no_store"), ("nothing", "bad_ref")):
+        with pytest.raises(SecretError) as e:
+            keys.shape(bad)
+        assert e.value.code == code
