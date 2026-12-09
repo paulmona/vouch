@@ -4,8 +4,10 @@ Runs as root (it must read every agent's home), loads each agent's 1Password
 logins with the broker's own Vault AppRole, and searches the configured roots
 (by default agent transcripts and config in ~/.claude, and the broker's
 database) and the broker's journal for each password and security answer
-(Concealed field), raw and JSON-escaped. Secrets are held in memory only. A
-match is logged as an error naming the login and the file, never the matched
+(Concealed field), raw, JSON-escaped and as a URL would carry it. It looks the
+same way for the key of every API grant, read from whichever secret store the
+grant names. Secrets are held in memory only. A
+match is logged as an error naming the login or the grant and the file, never the matched
 text; the owner's phones are alerted through Vouch, then an MQTT event is
 published when MQTT is configured, and the check exits 3. What was found in a
 root is logged when that root is done, and the journal is read in pieces, so
@@ -49,10 +51,14 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from itertools import zip_longest
 from pathlib import Path
+from urllib.parse import quote
 
 from . import config, events
 from .approval import ApprovalError, VouchApprovals
 from .onepw import AgentVault, OnePasswordError
+from .store import Store
+from .stores import Context, SecretError, Secrets
+from .stores import load as load_stores
 
 log = logging.getLogger("credbroker.leakcheck")
 
@@ -71,9 +77,12 @@ GRACE = 5  # seconds a root gets to notice its time is up before its thread is l
 EXIT_LEAK = 3    # not 1: that is what an uncaught error exits with, and the two must not look alike
 EXIT_FAILED = 1
 LEAK_TITLE = "A password is where an agent can read it"
-FOUND_NOT_LISTED = ("The daily check found a password or security answer where an agent can read it, and then stopped "
-                    "before it could list the places. Change it, then find out how it got there. The places are in "
-                    "the log: journalctl -u credbroker-leakcheck")
+KEY_TITLE = "An API key is where an agent can read it"
+BOTH_TITLE = "A password and an API key are where an agent can read them"
+API_KEY = "API key"  # the kind of a secret that a grant names
+FOUND_NOT_LISTED = ("The daily check found a password, security answer or API key where an agent can read it, and then "
+                    "stopped before it could list the places. Change it, then find out how it got there. The places are "
+                    "in the log: journalctl -u credbroker-leakcheck")
 OUT_OF = (errno.EMFILE, errno.ENFILE, errno.ENOMEM)  # the check's own trouble, not something odd about one file
 
 
@@ -84,14 +93,15 @@ class NotSearched(Exception):
 @dataclass(frozen=True)
 class Secret:
     agent: str
-    login: str
-    kind: str  # password | answer
+    login: str  # the login's title, or for an API key the grant's name
+    kind: str  # password | answer | API key
     value: str = field(repr=False)
 
     def needles(self) -> set[bytes]:
         raw = self.value.encode()
         escaped = json.dumps(self.value)[1:-1].encode()
-        return {raw, escaped}
+        in_a_url = quote(self.value, safe="").encode()  # a key sent in a query, as a log or a transcript would show it
+        return {raw, escaped, in_a_url}
 
 
 @dataclass(frozen=True)
@@ -433,6 +443,36 @@ async def load(agents, secrets_env: dict[str, str], unread: list[tuple[str, str]
     return out, short
 
 
+async def load_api_keys(store: Store, secrets: Secrets, agents: Iterable[str],
+                        unread: list[tuple[str, str, str]] | None = None) -> tuple[list[Secret], int]:
+    """The key of every API grant, read from whichever store the grant names, once for each
+    agent on it: a store may hand each agent a key of its own. Agents given the same key share
+    one Secret, so one place is counted once. A key that could not be read is added to `unread`
+    as (grant, agent, why): it was not checked. A grant none of today's agents is on is left out:
+    no agent is handed its key."""
+    known = set(agents)
+    out, short = [], 0
+    for g in store.api_grants():
+        by_value: dict[str, list[str]] = {}
+        for agent in sorted(a for a in g.agents if a in known):
+            try:
+                by_value.setdefault(await secrets.resolve(agent, g.secret), []).append(agent)
+            except SecretError as e:
+                if unread is not None:
+                    unread.append((g.name, agent, e.code))
+        for value, who in by_value.items():
+            if len(value) < MIN_LEN:
+                short += 1
+            else:
+                out.append(Secret("+".join(who), g.name, API_KEY, value))
+    return out, short
+
+
+def _title(hits: Iterable[Hit]) -> str:
+    kinds = {h.secret.kind == API_KEY for h in hits}
+    return BOTH_TITLE if len(kinds) == 2 else KEY_TITLE if kinds == {True} else LEAK_TITLE
+
+
 def _place(h: Hit, short: bool = False) -> str:
     """One hit as one line. With `short`, at most PLACE_LEN characters: a long login title
     loses its end and a long path its start, because the end of a path is the file."""
@@ -465,7 +505,7 @@ def _summary(hits: list[Hit], more: Counter[Secret] | None = None) -> tuple[int,
     count = sum(total.values())
     places = [p for turn in zip_longest(*by_agent.values()) for p in turn if p is not None][:MAX_PLACES]
     names = sorted(total)
-    lines = [f"The daily check found a password or security answer in {count} place(s). Change it, then find out "
+    lines = [f"The daily check found a password, security answer or API key in {count} place(s). Change it, then find out "
              "how it got there. Places per agent:",
              ", ".join(f"{_line(a)}: {total[a]}" for a in names[:MAX_AGENTS])
              + (f", and {len(names) - MAX_AGENTS} more agent(s)" if len(names) > MAX_AGENTS else "")]
@@ -512,10 +552,19 @@ async def run(canary: bool = False) -> int:
     env = load_secrets()
     unread: list[tuple[str, str]] = []
     secrets, short = await load(cfg.agents, env, unread)
+    no_keys: list[str] = []   # what kept an API key from being looked for
+    try:
+        keys, short_keys = await _api_keys(cfg, env, no_keys)
+        secrets, short = secrets + keys, short + short_keys
+    except Exception as e:  # noqa: BLE001 - the passwords are still looked for, and the owner hears that the keys were not
+        log.error("leak check: could not read the API grants: %s", type(e).__name__)
+        no_keys.append(f"the API grants could not be read ({type(e).__name__}), so no API key was looked for")
     if canary:
-        fake = Secret("canary", "TEST canary (not a real login)", "password", "canary-" + os.urandom(12).hex())
-        planted = _plant(canary_file, json.dumps({"content": f"planted for the leak check test: {fake.value}"}) + "\n")
-        secrets.append(fake)
+        fakes = [Secret("canary", "TEST canary (not a real login)", "password", "canary-" + os.urandom(12).hex()),
+                 Secret("canary", "TEST canary (not a real grant)", API_KEY, "canary-" + os.urandom(12).hex())]
+        planted = _plant(canary_file, "".join(
+            json.dumps({"content": f"planted for the leak check test: {fake.value}"}) + "\n" for fake in fakes))
+        secrets += fakes
     roots = [Path(p) for root in cfg.leakcheck.roots for p in sorted(glob.glob(root))]
     hits: list[Hit] = []
     unfinished: list[str] = []
@@ -528,10 +577,10 @@ async def run(canary: bool = False) -> int:
         finally:
             if canary:
                 _unplant(*planted)
-        return _report(cfg, env, secrets, short, roots, unread, hits, more, files, unfinished, in_journal, told)
+        return _report(cfg, env, secrets, short, roots, unread, hits, more, files, unfinished, in_journal, told, no_keys)
     except Exception as e:  # noqa: BLE001 - it had started on the files: whatever stopped it, the owner hears what is known
         log.exception("leak check: stopped part of the way through")
-        if (hits or more or in_journal) and LEAK_TITLE not in told:
+        if (hits or more or in_journal) and not {LEAK_TITLE, KEY_TITLE, BOTH_TITLE} & set(told):
             _alert(LEAK_TITLE, FOUND_NOT_LISTED)
         _alert("The daily leak check did not finish",
                f"It stopped with an error ({type(e).__name__}) part of the way through, so today's check is not "
@@ -539,10 +588,31 @@ async def run(canary: bool = False) -> int:
         return EXIT_FAILED
 
 
-def _report(cfg, env, secrets, short, roots, unread, hits, more, files, unfinished, in_journal, told) -> int:
+async def _api_keys(cfg, env, no_keys: list[str]) -> tuple[list[Secret], int]:
+    """The API keys to look for. The broker's database is opened to read only: the check may not
+    write there, and a file it made would be one the broker could not."""
+    if not os.path.exists(config.DB_PATH):
+        return [], 0   # the broker has never run: there are no grants
+    store = Store(config.DB_PATH, readonly=True)
+    if not store._q("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grants'"):
+        return [], 0   # a database from before API grants
+    if not store.api_grants():
+        return [], 0   # and no store is asked for anything
+    tokens = {a.name: env[a.op_token_key] for a in cfg.agents.values() if a.op_token_key and a.op_token_key in env}
+    unread: list[tuple[str, str, str]] = []
+    found = await load_api_keys(store, Secrets(load_stores(Context(tokens=tokens, secrets=env))),
+                                [a.name for a in cfg.agents.values()], unread)
+    for grant, agent, why in unread:
+        log.error("leak check: %s", _line(f"API {grant}, the key for {agent}: could not be read ({why}), so not looked for"))
+    for grant, n in sorted(Counter(grant for grant, _, _ in unread).items()):
+        no_keys.append(f"the key of the API {grant} could not be read for {n} agent(s)")
+    return found
+
+
+def _report(cfg, env, secrets, short, roots, unread, hits, more, files, unfinished, in_journal, told, no_keys=()) -> int:
     """Everything after the files were read: the journal, the log, the alerts and the event.
     `in_journal` and `told` are the caller's, so it knows what was found and sent if this raises."""
-    first: list[str] = []   # not finished, and not a root: named ahead of the roots, which an agent can add to
+    first: list[str] = list(no_keys)   # not finished, and not a root: named ahead of the roots, which an agent can add to
     for agent, n in sorted(Counter(agent for agent, _ in unread).items()):
         first.append(f"{n} login(s) of {agent} could not be read from 1Password")
     if not roots:   # each pattern may match nothing (an agent with no ~/.claude yet), but not all of them
@@ -563,8 +633,9 @@ def _report(cfg, env, secrets, short, roots, unread, hits, more, files, unfinish
              len(secrets), short, files, searched, len(hits) + sum(more.values()))
     if hits:
         count, places, body = _summary(hits, more)
-        _alert(LEAK_TITLE, body)   # first: the event is an extra, the phone is the point
-        told.append(LEAK_TITLE)
+        title = _title(hits)
+        _alert(title, body)   # first: the event is an extra, the phone is the point
+        told.append(title)
         if cfg.mqtt.url:
             try:
                 events.publish_once(cfg.mqtt, env, {"ts": events.now(), "kind": "leak", "count": count, "places": places})
