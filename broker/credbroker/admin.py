@@ -110,6 +110,8 @@ td.mono { font: 13px/1.4 ui-monospace, monospace; word-break: break-all; }
   fieldset label.pick { padding: 8px 0; } .actions button { flex: 1 1 auto; }
 }
 """
+# A browser keeps the stylesheet for an hour. The address changes with the styles, so a new release is seen at once.
+STYLE = "/style.css?v=" + hashlib.sha256(CSS.encode()).hexdigest()[:12]
 
 
 class Safe(str):
@@ -327,8 +329,8 @@ class Admin:
                    '<form method="post" action="/logout"><input type="hidden" name="csrf" value="{csrf}">'
                    '<button class="plain">Sign out {user}</button></form>', csrf=session.csrf, user=session.username) if session else Safe("")
         return page('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, '
-                    'initial-scale=1"><title>{title} · Vouch broker</title><link rel="stylesheet" href="/style.css"></head><body>'
-                    '<header><strong>Vouch broker</strong>{bar}</header><main>{body}</main></body></html>', title=title, bar=bar, body=body)
+                    'initial-scale=1"><title>{title} · Vouch broker</title><link rel="stylesheet" href="{css}"></head><body>'
+                    '<header><strong>Vouch broker</strong>{bar}</header><main>{body}</main></body></html>', title=title, bar=bar, body=body, css=STYLE)
 
     async def login_form(self, req: Request, error: str = "", status: int = 200) -> Answer:
         if req.session:
