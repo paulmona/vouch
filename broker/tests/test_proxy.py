@@ -259,6 +259,82 @@ def test_until_the_phone_can_be_asked_every_call_is_denied(tmp_path, api):
     assert api.requests == [] and env.keys.reads == 0
 
 
+def test_a_proxy_built_without_an_approver_denies(tmp_path, api):
+    """The default is the only thing between an agent and every API until the phone can be asked."""
+    import inspect
+    assert inspect.signature(Proxy).parameters["approve"].default is proxy.deny
+    assert asyncio.run(proxy.deny(None)) == "deny"
+    env = Env(tmp_path, api)
+    env.proxy = Proxy({ME: Agent(name="research", uid=ME)}, env.store, Secrets({"test": env.keys}))
+    assert env.proxy.approve is proxy.deny
+    refused(env.get(), 403, "denied")
+    refused(env.get(method=b"POST", body=b"{}"), 403, "denied")
+    assert api.requests == [] and env.keys.reads == 0
+
+
+@pytest.mark.parametrize("said", ["", None, "yes", "allow", "allowed", "approved", "ok", "ONCE", "once ", " once", "Always", "deny",
+                                  "denied", "cancelled", "pending", "error", True, 1, b"once", ["once"], ("once",), "once\n"])
+def test_only_the_four_known_answers_let_a_call_through(tmp_path, api, said):
+    """Anything else is a refusal: an approver that fails or changes must not fail open."""
+    async def approve(call):
+        return said
+    env = Env(tmp_path, api, approve=approve)
+    refused(env.get(), 403, "denied")
+    assert len(env.asked) == 1 and api.requests == [] and env.keys.reads == 0
+
+
+@pytest.mark.parametrize("said", ["once", "timed", "always", "standing"])
+def test_each_known_answer_lets_the_call_through(tmp_path, api, said):
+    async def approve(call):
+        return said
+    assert Env(tmp_path, api, approve=approve).get()[0] == 200 and len(api.requests) == 1
+
+
+def test_the_broker_as_it_starts_denies_every_api_call(tmp_path, api, monkeypatch):
+    """server.run() is the only place the real proxy is built. Whatever it is given there, no call gets out."""
+    import grp
+
+    from credbroker import server
+    from credbroker.config import Config
+    Env(tmp_path, api)  # saves the grant in the database the broker will open
+    keys = FakeStore()
+    monkeypatch.setattr(server, "Bus", lambda *a: pytest.fail("MQTT is off"))
+    monkeypatch.setattr(server.config, "load", lambda: Config({ME: Agent(name="research", uid=ME)}))
+    monkeypatch.setattr("credbroker.bootstrap.load_secrets", lambda: {})
+    monkeypatch.setattr(server.stores, "load", lambda ctx: {"test": keys})
+    monkeypatch.setattr(server.config, "DB_PATH", str(tmp_path / "b.db"))
+    monkeypatch.setattr(server.config, "SOCKET_PATH", str(tmp_path / "b.sock"))
+    monkeypatch.setattr(server.config, "API_SOCKET_PATH", str(tmp_path / "api.sock"))
+    monkeypatch.setattr(server.grp, "getgrnam", lambda name: grp.getgrgid(os.getgid()))
+    built = []
+    real = server.Proxy
+    monkeypatch.setattr(server, "Proxy", lambda *a, **kw: built.append(real(*a, **kw)) or built[-1])
+
+    async def go():
+        task = asyncio.create_task(server.run())
+        while not (tmp_path / "api.sock").exists() and not task.done():
+            await asyncio.sleep(0.01)
+        out = []
+        for raw in (b"GET /api/items HTTP/1.1\r\nHost: movies\r\n\r\n",
+                    b"POST /api/items HTTP/1.1\r\nHost: movies\r\nContent-Length: 2\r\n\r\n{}",
+                    b"GET /api/items HTTP/1.1\r\nHost: other\r\n\r\n"):
+            r, w = await asyncio.open_unix_connection(str(tmp_path / "api.sock"))
+            w.write(raw)
+            out.append(answer(await asyncio.wait_for(r.read(-1), 10)))
+            w.close()
+        out.append(os.stat(tmp_path / "api.sock").st_mode & 0o777)  # read while it is there: Python 3.13 removes it on close
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return out
+    get, post, other, mode = asyncio.run(go())
+    refused(get, 403, "denied")
+    refused(post, 403, "denied")
+    refused(other, 403, "no_grant")
+    assert api.requests == [] and keys.reads == 0
+    assert len(built) == 1 and built[0].approve is proxy.deny and mode == 0o660
+
+
 def test_denied_and_timed_out(tmp_path, api):
     async def no(call):
         return "deny"
@@ -723,6 +799,71 @@ def test_an_answer_the_broker_cannot_read_is_refused_whole(tmp_path, extra, body
     assert KEY.encode() not in anywhere(*result)
 
 
+def test_unpacking_never_holds_more_than_the_limit(monkeypatch):
+    """The refusal alone is not the bound: without a cap on each step, the whole of it is in memory first."""
+    monkeypatch.setattr(proxy, "MAX_BODY", 100_000)
+    real, most = zlib.decompressobj, []
+
+    class Watched:
+        def __init__(self, *a):
+            self._d = real(*a)
+
+        def decompress(self, data, max_length=0):
+            out = self._d.decompress(data, max_length)
+            most.append(len(out) if max_length else float("inf"))
+            return out
+
+        def __getattr__(self, name):
+            return getattr(self._d, name)
+    monkeypatch.setattr(proxy.zlib, "decompressobj", Watched)
+    for name, bomb in (("gzip", gzip.compress(b"\0" * 5_000_000)), ("deflate", zlib.compress(b"\0" * 5_000_000)),
+                       ("gzip", gzip.compress(b"a" * 60_000) + gzip.compress(b"b" * 60_000))):
+        most.clear()
+        with pytest.raises(Refusal) as e:
+            proxy._inflate(bomb, name)
+        assert e.value.code == "response_refused" and "larger than the broker passes on" in str(e.value)
+        assert most and max(most) <= 100_001
+    # Exactly the limit is passed on, and one byte more is not.
+    assert proxy._inflate(gzip.compress(b"a" * 100_000), "gzip") == b"a" * 100_000
+    with pytest.raises(Refusal, match="larger than the broker passes on"):
+        proxy._inflate(gzip.compress(b"a" * 100_001), "gzip")
+
+
+@pytest.mark.parametrize("status", [b"101 Switching Protocols", b"102 Processing", b"103 Early Hints", b"199 Anything"])
+def test_an_answer_below_200_is_refused(tmp_path, status):
+    """After a 101 the connection is no longer HTTP, and what follows would never be searched for the key."""
+    for i, extra in enumerate((b"Upgrade: websocket\r\nConnection: Upgrade\r\n", b"X-Plain: 1\r\n", b"")):
+        api = Api(lambda req, extra=extra: b"HTTP/1.1 " + status + b"\r\n" + extra + b"\r\n" + KEY.encode())
+        result = Env(sub(tmp_path, str(i)), api).get()
+        # By this refusal and no other: nothing later in the path is relied on to catch it.
+        assert "switch protocols" in refused(result, 502, "response_refused")
+        assert KEY.encode() not in anywhere(*result) and len(api.requests) == 1
+
+
+def test_the_apis_own_hop_by_hop_headers_are_not_returned(tmp_path):
+    extra = (b"TE: trailers\r\nTrailer: X-After\r\nUpgrade: h2c\r\nKeep-Alive: timeout=5\r\nProxy-Authenticate: Basic\r\n"
+             b"Proxy-Connection: keep-alive\r\nConnection: close\r\nSet-Cookie: s=1\r\nSet-Cookie2: s=2\r\nX-Kept: yes\r\n")
+    status, headers, body = Env(tmp_path, Api(lambda req: ok(b"hello", extra))).get()
+    assert status == 200 and body == b"hello" and headers["x-kept"] == ["yes"] and headers["content-length"] == ["5"]
+    for name in ("te", "trailer", "upgrade", "keep-alive", "proxy-authenticate", "proxy-connection", "set-cookie", "set-cookie2"):
+        assert name not in headers, name
+    assert headers["connection"] == ["close"]  # the broker's own
+
+
+def test_a_key_of_exactly_eight_characters_is_used_and_taken_out(tmp_path):
+    """Eight is the least. Seven is refused (above); eight must work, and be found in the answer."""
+    api = Api(lambda req: ok(b"your key is 8charKEY, again: 8charKEY"))
+    env = Env(tmp_path, api)
+    env.keys.value = "8charKEY"
+    status, _, body = env.get()
+    assert status == 200 and body == b"your key is " + REDACTED + b", again: " + REDACTED
+    assert b"x-api-key: 8charkey" in api.requests[0].lower()
+    env.keys.value = "8charKE"
+    env.proxy.secrets.forget()
+    refused(env.get(), 502, "store_unavailable")
+    assert len(api.requests) == 1
+
+
 def test_a_small_answer_that_unpacks_into_a_huge_one(tmp_path, monkeypatch):
     monkeypatch.setattr(proxy, "MAX_BODY", 100_000)
     bomb = gzip.compress(b"\0" * 5_000_000 + KEY.encode())
@@ -969,6 +1110,38 @@ def test_a_request_sent_a_byte_at_a_time_does_not_keep_its_connection(env, api, 
     # A request that is merely not instant is still read.
     data, took = env.run(slowly([head] + [b"a" * 100] * 5, 0.02))
     assert answer(data)[0] == 200
+
+
+def test_an_api_that_says_nothing_is_given_up_on_after_one_read_timeout(tmp_path, monkeypatch):
+    """READ_TIMEOUT alone, with the limit on the whole call left far off."""
+    monkeypatch.setattr(proxy, "READ_TIMEOUT", 0.3)
+
+    def silent(req):
+        time.sleep(3)
+        return ok(b"late")
+    start = time.monotonic()
+    refused(Env(tmp_path, Api(silent)).get(), 502, "upstream_unreachable")
+    assert 0.25 < time.monotonic() - start < 2
+
+    def stalls(req):  # the head arrives, then the body stops
+        yield b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"
+        time.sleep(3)
+        yield b"defghij"
+    start = time.monotonic()
+    refused(Env(sub(tmp_path, "b"), Api(stalls)).get(), 502, "upstream_unreachable")
+    assert 0.25 < time.monotonic() - start < 2
+
+
+def test_an_agent_that_stops_sending_is_given_up_on_after_one_read_timeout(env, api, monkeypatch):
+    """READ_TIMEOUT alone: the limits on the whole head and the whole body are left far off."""
+    monkeypatch.setattr(proxy, "READ_TIMEOUT", 0.3)
+    monkeypatch.setattr(proxy, "HEAD_TIMEOUT", 30)
+    monkeypatch.setattr(proxy, "BODY_TIMEOUT", 60)
+    for part in (b"GET /api/items HTTP/1.1\r\nHost: mov",
+                 b"POST /api/items HTTP/1.1\r\nHost: movies\r\nContent-Length: 10\r\n\r\nabc"):
+        data, took = env.run(slowly([part], 0, then=3))
+        assert data == b"" and 0.25 < took < 2 and env.proxy._open == {}
+    assert api.requests == [] and env.asked == []
 
 
 def test_a_stranger_is_turned_away_before_anything_is_read(tmp_path, api):
@@ -1280,6 +1453,32 @@ def test_nothing_about_a_call_reaches_the_log_but_its_shape(tmp_path, caplog):
     assert "research api movies GET '/api/items' -> 200 (rule 'read')" in text
     assert "refused: not_allowed" in text and "refused: store_unavailable" in text
     assert KEY not in text and "in-the-query" not in text and "header-value" not in text
+
+
+def test_the_api_socket_is_given_to_the_agents_group(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    did = []
+    monkeypatch.setattr(proxy.grp, "getgrnam", lambda name: SimpleNamespace(gr_gid={"vouch-agents": 4242}[name]))
+    monkeypatch.setattr(proxy.os, "chown", lambda path, uid, gid: did.append(("chown", path, uid, gid)))
+    real = os.chmod
+    monkeypatch.setattr(proxy.os, "chmod", lambda path, mode: did.append(("chmod", path, mode)) or real(path, mode))
+
+    async def go(**kw):
+        p = Proxy({}, Store(tmp_path / "b.db"), Secrets({}))
+        server = await p.serve(str(tmp_path / "api.sock"), **kw)
+        mode = os.stat(tmp_path / "api.sock").st_mode & 0o777
+        server.close()
+        return mode
+    path = str(tmp_path / "api.sock")
+    assert asyncio.run(go(group="vouch-agents")) == 0o660
+    # The group and nobody's user, then the mode: never open to others in between or after.
+    assert did == [("chown", path, -1, 4242), ("chmod", path, 0o660)]
+    with pytest.raises(KeyError):  # a group that does not exist stops the broker; it does not leave the socket as it fell
+        asyncio.run(go(group="no-such-group"))
+    import inspect
+
+    from credbroker import config
+    assert inspect.signature(Proxy.serve).parameters["group"].default == config.SOCKET_GROUP and config.SOCKET_GROUP
 
 
 def test_the_api_socket_is_for_the_agents_group_only(tmp_path):

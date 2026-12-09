@@ -281,6 +281,60 @@ def test_1password_unreachable_never_repeats_what_the_sdk_said():
     fails(down.check("research", "op://Agents/Movies/api key"), "unreachable")
 
 
+def test_1password_each_agent_has_its_own_account_vault_list_and_item_list():
+    """Two agents whose accounts each hold a vault called Agents, with different ids and different keys.
+    Shared between them, any one of the three would hand an agent what the other's account holds."""
+    def account(vault_id, item_id, value):
+        return FakeOp([{"id": vault_id, "title": "Agents", "items": [
+            {"id": item_id, "title": "Movies", "fields": [("f1", "api key", value)]}]}])
+    clients = {"tok-r": account("v-r", "i-r", "the key of research"), "tok-a": account("v-a", "i-a", "the key of assistant")}
+    seen = []
+
+    async def connect(token):
+        seen.append(token)
+        return clients[token]
+    now = [0.0]
+    store = OnePasswordStore(Context(tokens={"research": "tok-r", "assistant": "tok-a"}), connect, lambda: now[0])
+    ref = "op://Agents/Movies/api key"
+    for _ in range(3):
+        assert run(store.resolve("research", ref)) == "the key of research"
+        assert run(store.resolve("assistant", ref)) == "the key of assistant"
+        run(store.check("research", ref))
+        run(store.check("assistant", ref))
+    assert seen == ["tok-r", "tok-a"]  # signed in once each
+    for client, v, i in ((clients["tok-r"], "v-r", "i-r"), (clients["tok-a"], "v-a", "i-a")):
+        assert client.calls.count("vaults.list") == 1 and client.calls.count(("items.list", v)) == 1
+        assert set(client.calls) == {"vaults.list", ("items.list", v), ("items.get", v, i)}
+    # The item list is kept five minutes, for each agent apart.
+    now[0] = 299.9
+    run(store.resolve("research", ref))
+    assert clients["tok-r"].calls.count(("items.list", "v-r")) == 1
+    now[0] = 300.0
+    run(store.resolve("research", ref))
+    assert clients["tok-r"].calls.count(("items.list", "v-r")) == 2 and clients["tok-a"].calls.count(("items.list", "v-a")) == 1
+    with pytest.raises(SecretError) as e:
+        run(store.resolve("stranger", ref))
+    assert e.value.code in ("denied", "unreachable", "not_found") and seen == ["tok-r", "tok-a"]
+
+
+def test_known_is_true_for_sixty_seconds_for_the_agent_that_read_the_key():
+    now, c = [0.0], Counting()
+    s = Secrets({"op": c}, clock=lambda: now[0])
+    assert not s.known("research", "op://a/b/c")
+    run(s.check("research", "op://a/b/c"))
+    assert not s.known("research", "op://a/b/c")  # a check reads no value
+    run(s.resolve("research", "op://a/b/c"))
+    for t, still in ((0.0, True), (30.0, True), (59.999, True), (60.0, False), (60.001, False), (3600.0, False)):
+        now[0] = t
+        assert s.known("research", "op://a/b/c") is still, t
+        assert s.known("assistant", "op://a/b/c") is False and s.known("research", "op://a/b/d") is False
+    now[0] = 0.0
+    run(s.resolve("assistant", "op://a/b/c"))
+    assert s.known("assistant", "op://a/b/c") and s.known("research", "op://a/b/c")
+    s.forget()
+    assert not s.known("assistant", "op://a/b/c") and not s.known("research", "op://a/b/c")
+
+
 def test_1password_first_calls_for_several_keys_sign_in_and_list_once():
     seen = []
     store, client = op_store(seen=seen)

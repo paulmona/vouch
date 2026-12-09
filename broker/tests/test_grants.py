@@ -402,6 +402,33 @@ def store(tmp_path):
     return Store(tmp_path / "b.db")
 
 
+@pytest.mark.parametrize("address,private", [
+    ("9.255.255.255", False), ("10.0.0.0", True), ("10.255.255.255", True), ("11.0.0.0", False),
+    ("126.255.255.255", False), ("127.0.0.0", True), ("127.255.255.255", True), ("128.0.0.0", False),
+    ("172.15.255.255", False), ("172.16.0.0", True), ("172.23.255.255", True), ("172.24.0.0", True),
+    ("172.31.255.255", True), ("172.32.0.0", False), ("172.47.255.255", False),
+    ("192.167.255.255", False), ("192.168.0.0", True), ("192.168.127.255", True), ("192.168.128.0", True),
+    ("192.168.255.255", True), ("192.169.0.0", False),
+    ("169.253.255.255", False), ("169.254.0.0", False), ("169.254.255.255", False),
+    ("::", False), ("::1", True), ("::2", False),
+    ("fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", False), ("fc00::", True), ("fcff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", True),
+    ("fd00::", True), ("fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", True), ("fe00::", False), ("f800::", False),
+    ("fe80::", False), ("febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff", False),
+    ("::ffff:172.31.255.255", True), ("::ffff:172.32.0.0", False), ("::ffff:192.169.0.0", False),
+])
+def test_the_private_ranges_end_exactly_where_they_should(address, private):
+    from credbroker import net
+    assert net.private(address, lambda host: pytest.fail("an address needs no lookup")) is private
+    assert net.private("some.name", lambda host: [address]) is private
+    assert net.private("some.name", lambda host: ["10.0.0.1", address]) is private  # every address must be private
+    host = f"[{address}]" if ":" in address else address
+    if private:
+        assert check("x", table(upstream=f"http://{host}", allow_plain_http=True), grants.lookup).allow_plain_http
+    else:
+        with pytest.raises(GrantError, match="private or loopback"):
+            check("x", table(upstream=f"http://{host}", allow_plain_http=True), grants.lookup)
+
+
 def tamper(tmp_path, sql, *args):
     db = sqlite3.connect(tmp_path / "b.db", isolation_level=None)
     db.execute(sql, args)
