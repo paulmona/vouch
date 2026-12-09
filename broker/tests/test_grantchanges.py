@@ -50,11 +50,12 @@ def card(change, before, after):
 def test_a_grant_as_the_phone_shows_it():
     assert snapshot(MOVIES) == {
         "description": "Radarr (movies)", "upstream": "https://radarr.example.com", "secret_ref": "op://Research/Radarr/api key",
-        "auth": "Authorization header", "agents": ["research"],
+        "auth": "Authorization header", "agents": ["research"], "forward": [],
         "rules": [{"name": "read", "matches": ["GET /**", "HEAD /**"], "longest": "always"}]}
     assert snapshot(None) is None
     basic = Grant(name="b", upstream="https://x.example", secret="vault://kv/x#k", agents=("a", "b"), rules=MOVIES.rules, basic=True, username="svc")
     assert snapshot(basic)["auth"] == "Basic sign-in as svc" and snapshot(basic)["description"] is None
+    assert snapshot(Grant(**{**MOVIES.__dict__, "forward": ("If-Match", "X-Trace")}))["forward"] == ["If-Match", "X-Trace"]
     long = Grant(**{**MOVIES.__dict__, "header": "X-" + "a" * 200 + ": {secret}"})
     assert len(snapshot(long)["auth"]) == 100  # the most Vouch takes
     assert KEY not in repr(snapshot(MOVIES)) and "{secret}" not in repr(snapshot(MOVIES))
@@ -64,13 +65,14 @@ def test_every_grant_the_broker_accepts_fits_what_vouch_accepts():
     """The contract's limits (api/broker.yaml, GrantSnapshot), against the largest grant grants.check passes."""
     rules = [{"name": f"r{i}" + "n" * 60, "match": [f"GET /{'p' * 180}/{j}" for j in range(20)], "longest": "once"} for i in range(20)]
     g = grants.check("m" * 63, {"description": "d" * 120, "upstream": "https://" + "h" * 480 + ".example", "secret": "op://" + "s" * 295,
-                                "header": "X-" + "k" * 280 + ": {secret}", "agents": [f"a{i:02}" + "g" * 28 for i in range(20)],
+                                "header": "X-" + "k" * 280 + ": {secret}", "forward": [f"X-F{i:02}" + "f" * 190 for i in range(20)], "agents": [f"a{i:02}" + "g" * 28 for i in range(20)],
                                 "rules": rules}, resolve=no_dns)
     s = snapshot(g)
     assert len(s["description"]) <= 120 and len(s["upstream"]) <= 500 and len(s["secret_ref"]) <= 300 and len(s["auth"]) <= 100
     assert len(s["agents"]) <= 20 and all(len(a) <= 64 for a in s["agents"]) and len(s["rules"]) <= 20
+    assert len(s["forward"]) == 20 and all(re.fullmatch(r"[!#$%&'*+.^`|~0-9A-Za-z-]{1,200}", h) for h in s["forward"])
     assert all(len(r["name"]) <= 64 and len(r["matches"]) <= 20 and all(len(m) <= 200 for m in r["matches"]) for r in s["rules"])
-    assert set(s) == {"description", "upstream", "secret_ref", "auth", "agents", "rules"}  # Vouch refuses a field it does not know
+    assert set(s) == {"description", "upstream", "secret_ref", "auth", "agents", "forward", "rules"}  # Vouch refuses a field it does not know
 
 
 # --- told of each change ---
@@ -523,3 +525,16 @@ def test_the_broker_gives_the_page_its_settings_and_the_phone(tmp_path, monkeypa
     (changes,) = seen
     assert changes.policy == GrantChanges(False, True) and changes.vouch._path == str(tmp_path / "vouch.sock")
     assert changes._forget.__self__.__class__.__name__ == "Secrets" and changes.store.api_grants() == []
+
+
+def test_a_change_to_only_the_headers_an_agent_may_send_reaches_the_phone(vouch, store):
+    """Before, the phone was shown such a change with nothing different in it."""
+    srv, v = vouch(final="once", polls=0)
+    more = Grant(**{**MOVIES.__dict__, "forward": ("If-Match",)})
+    store.save_api_grant(MOVIES, "test")
+    asyncio.run(Changes(store, v).save(more, WHO))
+    asyncio.run(Changes(store, v, ASK).save(MOVIES, WHO))
+    told, asked = srv.notices[0]["grant_change"], srv.created[0]["grant_change"]
+    assert (told["before"]["forward"], told["after"]["forward"]) == ([], ["If-Match"])
+    assert (asked["before"]["forward"], asked["after"]["forward"]) == (["If-Match"], [])
+    assert {k: v for k, v in told["before"].items() if k != "forward"} == {k: v for k, v in told["after"].items() if k != "forward"}

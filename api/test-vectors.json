@@ -249,6 +249,9 @@
                 "research",
                 "assistant"
               ],
+              "forward": [
+                "If-Match"
+              ],
               "rules": [
                 {
                   "name": "read",
@@ -277,6 +280,9 @@
                 "research",
                 "assistant"
               ],
+              "forward": [
+                "If-Match"
+              ],
               "rules": [
                 {
                   "name": "read",
@@ -297,8 +303,8 @@
             }
           }
         },
-        "canonical": "vouch-shown-v2\nrequest_id=16:req_Gr4ntChg9Lm2\nkind=12:grant_change\nagent=18:Admin page (owner)\nsite=21:xn--bcher-kva.example\nexpires_at=24:2026-01-05T03:04:05.000Z\nallowed_decisions=9:once,deny\ntimed_seconds=-\nchange=7:changed\ngrant_name=6:movies\nbefore=7:present\ndescription=13:Movie library\nupstream=31:https://movies.example.com:7878\nupstream_host=23:movies.example.com:7878\nsecret_ref=26:op://Agents/Movies/api key\nauth=16:X-Api-Key header\nagent=8:research\nagent=9:assistant\nrule=4:read\nlongest=6:always\nmatch=14:GET /api/v3/**\nrule=13:change movies\nlongest=5:timed\nmatch=18:POST /api/v3/movie\nmatch=22:DELETE /api/v3/movie/*\nafter=7:present\ndescription=13:Movie library\nupstream=28:https://bücher.example:7878\nupstream_host=26:xn--bcher-kva.example:7878\nsecret_ref=26:op://Agents/Movies/api key\nauth=16:X-Api-Key header\nagent=8:research\nagent=9:assistant\nrule=4:read\nlongest=6:always\nmatch=14:GET /api/v3/**\nrule=13:change movies\nlongest=5:timed\nmatch=18:POST /api/v3/movie\nmatch=22:DELETE /api/v3/movie/*\n",
-        "shown_digest": "fc2825a734edde011207582cb621cd827ad310be22ea884923cdb076d03a7f89"
+        "canonical": "vouch-shown-v2\nrequest_id=16:req_Gr4ntChg9Lm2\nkind=12:grant_change\nagent=18:Admin page (owner)\nsite=21:xn--bcher-kva.example\nexpires_at=24:2026-01-05T03:04:05.000Z\nallowed_decisions=9:once,deny\ntimed_seconds=-\nchange=7:changed\ngrant_name=6:movies\nbefore=7:present\ndescription=13:Movie library\nupstream=31:https://movies.example.com:7878\nupstream_host=23:movies.example.com:7878\nsecret_ref=26:op://Agents/Movies/api key\nauth=16:X-Api-Key header\nagent=8:research\nagent=9:assistant\nforward=8:If-Match\nrule=4:read\nlongest=6:always\nmatch=14:GET /api/v3/**\nrule=13:change movies\nlongest=5:timed\nmatch=18:POST /api/v3/movie\nmatch=22:DELETE /api/v3/movie/*\nafter=7:present\ndescription=13:Movie library\nupstream=28:https://bücher.example:7878\nupstream_host=26:xn--bcher-kva.example:7878\nsecret_ref=26:op://Agents/Movies/api key\nauth=16:X-Api-Key header\nagent=8:research\nagent=9:assistant\nforward=8:If-Match\nrule=4:read\nlongest=6:always\nmatch=14:GET /api/v3/**\nrule=13:change movies\nlongest=5:timed\nmatch=18:POST /api/v3/movie\nmatch=22:DELETE /api/v3/movie/*\n",
+        "shown_digest": "d634ef7dccbec484675a2cc981e19bdaee11122d1111cd0275bc2711686b77e2"
       },
       {
         "name": "grant_change, a grant added with no description, agents or rules",
@@ -325,12 +331,98 @@
               "secret_ref": "vault://apps/movies#api_key",
               "auth": "Bearer token",
               "agents": [],
+              "forward": [],
               "rules": []
             }
           }
         },
         "canonical": "vouch-shown-v2\nrequest_id=16:req_Gr4ntChg9Lm3\nkind=12:grant_change\nagent=18:Admin page (owner)\nsite=18:movies.example.com\nexpires_at=24:2026-01-05T03:04:05.000Z\nallowed_decisions=9:once,deny\ntimed_seconds=-\nchange=5:added\ngrant_name=6:movies\nbefore=-\nafter=7:present\ndescription=-\nupstream=26:https://movies.example.com\nupstream_host=18:movies.example.com\nsecret_ref=27:vault://apps/movies#api_key\nauth=12:Bearer token\n",
         "shown_digest": "5e4ebcf5f2b4249b9d362a18d9027f902b9160889ee9c1d5e9e5b2da783d2d1e"
+      },
+      {
+        "name": "grant_change, only the headers an agent may send changed",
+        "request": {
+          "request_id": "req_Gr4ntFwd7Qx1",
+          "kind": "grant_change",
+          "agent": "Admin page (owner)",
+          "site": "movies.example.com",
+          "login_title": null,
+          "expires_at": "2026-01-05T03:04:05.000Z",
+          "allowed_decisions": [
+            "once",
+            "deny"
+          ],
+          "timed_seconds": null,
+          "grant_change": {
+            "change": "changed",
+            "grant_name": "movies",
+            "before": {
+              "description": "Movie library",
+              "upstream": "https://movies.example.com:7878",
+              "upstream_host": "movies.example.com:7878",
+              "secret_ref": "op://Agents/Movies/api key",
+              "auth": "X-Api-Key header",
+              "agents": [
+                "research",
+                "assistant"
+              ],
+              "forward": [
+                "If-Match"
+              ],
+              "rules": [
+                {
+                  "name": "read",
+                  "matches": [
+                    "GET /api/v3/**"
+                  ],
+                  "longest": "always"
+                },
+                {
+                  "name": "change movies",
+                  "matches": [
+                    "POST /api/v3/movie",
+                    "DELETE /api/v3/movie/*"
+                  ],
+                  "longest": "timed"
+                }
+              ]
+            },
+            "after": {
+              "description": "Movie library",
+              "upstream": "https://movies.example.com:7878",
+              "upstream_host": "movies.example.com:7878",
+              "secret_ref": "op://Agents/Movies/api key",
+              "auth": "X-Api-Key header",
+              "agents": [
+                "research",
+                "assistant"
+              ],
+              "forward": [
+                "If-Match",
+                "X-Sonarr-Override"
+              ],
+              "rules": [
+                {
+                  "name": "read",
+                  "matches": [
+                    "GET /api/v3/**"
+                  ],
+                  "longest": "always"
+                },
+                {
+                  "name": "change movies",
+                  "matches": [
+                    "POST /api/v3/movie",
+                    "DELETE /api/v3/movie/*"
+                  ],
+                  "longest": "timed"
+                }
+              ]
+            }
+          }
+        },
+        "canonical": "vouch-shown-v2\nrequest_id=16:req_Gr4ntFwd7Qx1\nkind=12:grant_change\nagent=18:Admin page (owner)\nsite=18:movies.example.com\nexpires_at=24:2026-01-05T03:04:05.000Z\nallowed_decisions=9:once,deny\ntimed_seconds=-\nchange=7:changed\ngrant_name=6:movies\nbefore=7:present\ndescription=13:Movie library\nupstream=31:https://movies.example.com:7878\nupstream_host=23:movies.example.com:7878\nsecret_ref=26:op://Agents/Movies/api key\nauth=16:X-Api-Key header\nagent=8:research\nagent=9:assistant\nforward=8:If-Match\nrule=4:read\nlongest=6:always\nmatch=14:GET /api/v3/**\nrule=13:change movies\nlongest=5:timed\nmatch=18:POST /api/v3/movie\nmatch=22:DELETE /api/v3/movie/*\nafter=7:present\ndescription=13:Movie library\nupstream=31:https://movies.example.com:7878\nupstream_host=23:movies.example.com:7878\nsecret_ref=26:op://Agents/Movies/api key\nauth=16:X-Api-Key header\nagent=8:research\nagent=9:assistant\nforward=8:If-Match\nforward=17:X-Sonarr-Override\nrule=4:read\nlongest=6:always\nmatch=14:GET /api/v3/**\nrule=13:change movies\nlongest=5:timed\nmatch=18:POST /api/v3/movie\nmatch=22:DELETE /api/v3/movie/*\n",
+        "shown_digest": "013d22fe0d6fbe290d55ad609ef152a3666b4d204242bd4afca496941b761fd7"
       }
     ]
   }

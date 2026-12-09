@@ -394,6 +394,14 @@ components:
         secret_ref: { type: string, minLength: 1, maxLength: 300, description: "Where the key is read from. A reference, never the key.", examples: ["op://Agents/Movies/api key"] }
         auth: { type: string, minLength: 1, maxLength: 100, description: "How the key is sent, in words.", examples: ["X-Api-Key header"] }
         agents: { type: array, maxItems: 20, items: { type: string, minLength: 1, maxLength: 64 } }
+        forward:
+          type: array
+          maxItems: 20
+          items: { type: string, pattern: "^[!#$%&'*+.^`|~0-9A-Za-z-]{1,200}$" }
+          description: |
+            The names of the request headers an agent may send through, beyond
+            the few every grant allows. Leave it out for none.
+          examples: [["If-Match"]]
         rules:
           type: array
           maxItems: 20

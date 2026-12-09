@@ -58,7 +58,7 @@ def _auth(g: Grant) -> str:
 def snapshot(g: Grant | None) -> dict | None:
     """A grant as Vouch shows it (GrantSnapshot in api/broker.yaml). The key's reference, never the key."""
     return g and {"description": g.description, "upstream": g.upstream, "secret_ref": g.secret, "auth": _auth(g),
-                  "agents": list(g.agents), "rules": [{"name": r.name, "matches": list(r.match), "longest": r.longest} for r in g.rules]}
+                  "agents": list(g.agents), "forward": list(g.forward), "rules": [{"name": r.name, "matches": list(r.match), "longest": r.longest} for r in g.rules]}
 
 
 class Changes:

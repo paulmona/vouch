@@ -44,6 +44,7 @@ const snapshotFields = (side: string, s: GrantSnapshot | null): Field[] => s ===
   [side, "present"], ["description", s.description], ["upstream", s.upstream], ["upstream_host", s.upstream_host],
   ["secret_ref", s.secret_ref], ["auth", s.auth],
   ...s.agents.map((a): Field => ["agent", a]),
+  ...s.forward.map((h): Field => ["forward", h]),
   ...s.rules.flatMap((r): Field[] => [["rule", r.name], ["longest", r.longest], ...r.matches.map((m): Field => ["match", m])]),
 ];
 

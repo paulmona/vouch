@@ -15,6 +15,7 @@ import { Push } from "../src/push.ts";
 import { appRoutes } from "../src/routes/app.ts";
 import { brokerRoutes } from "../src/routes/broker.ts";
 import { buildListener } from "../src/server.ts";
+import { storedGrantChange } from "../src/detail.ts";
 import { shownCanonical, shownDigest, type Shown } from "../src/shown.ts";
 import { deviceKey, signedHeaders } from "./helpers/attest.ts";
 
@@ -56,9 +57,9 @@ function setup() {
       get: (url: string) => call("GET", url),
       checkin: (body: object) => call("POST", "/v1/devices/me/checkin", JSON.stringify(body)),
       // Like the app: fetch, then answer with the digest of what was fetched.
-      decide: async (id: string, decision: string) => {
+      decide: async (id: string, decision: string, digest?: string) => {
         const shown = (await call("GET", `/v1/requests/${id}`)).json() as Shown;
-        return call("POST", `/v1/requests/${id}/decision`, JSON.stringify({ decision, shown_digest: shownDigest(shown) }), decisionKey);
+        return call("POST", `/v1/requests/${id}/decision`, JSON.stringify({ decision, shown_digest: digest ?? shownDigest(shown) }), decisionKey);
       },
     };
   };
@@ -284,6 +285,46 @@ test("grant_change: the server works out the host the owner is shown, in ASCII",
   assert.equal((await p.decide(view.request_id, "once")).statusCode, 200);
 });
 
+test("grant_change: the headers an agent may send are shown, and are part of what is signed", async () => {
+  const s = setup();
+  const p = s.phone("a");
+  const after = { ...SNAPSHOT, forward: ["If-Match", "X-Sonarr-Override"] };
+  const r = await s.post("/v1/approvals", { request_id: "req_forward01", kind: "grant_change", agent: "Admin page",
+    expires_at: new Date(Date.now() + 60_000).toISOString(), grant_change: { ...CHANGED, after } });
+  assert.equal(r.statusCode, 202, r.body);
+  const view = (await p.get("/v1/requests/req_forward01")).json() as Shown;
+  // A broker that sends none means none: the phone always has the list.
+  assert.deepEqual(view.grant_change!.before!.forward, []);
+  assert.deepEqual(view.grant_change!.after!.forward, ["If-Match", "X-Sonarr-Override"]);
+  assert.match(shownCanonical(view), /agent=8:research\nforward=8:If-Match\nforward=17:X-Sonarr-Override\nrule=4:read\n/);
+  const none = structuredClone(view);
+  none.grant_change!.after!.forward = [];
+  assert.notEqual(shownDigest(none), shownDigest(view));
+  // The owner answers what was shown, and an answer for the same change without the headers is not that.
+  assert.equal((await p.decide("req_forward01", "once", shownDigest(none))).statusCode, 409);
+  assert.equal((await p.decide("req_forward01", "once")).statusCode, 200);
+
+  const n = await s.post("/v1/notices", { notice_id: "ntc_forward1", grant_change: { ...CHANGED, after } });
+  assert.equal(n.statusCode, 202, n.body);
+  const alert = (await p.get("/v1/alerts/ntc_forward1")).json();
+  assert.deepEqual([alert.grant_change.before.forward, alert.grant_change.after.forward], [[], ["If-Match", "X-Sonarr-Override"]]);
+
+  for (const [what, forward] of [["a name with a space", ["If Match"]], ["a name with a colon", ["If-Match: x"]], ["a line break", ["If-Match\nrule"]],
+    ["an empty name", [""]], ["a hidden character", ["If\u200bMatch"]],
+    ["too many", Array.from({ length: 21 }, (_, i) => `X-H${i}`)], ["too long", ["X".repeat(201)]]] as [string, unknown][]) {
+    const bad = await s.post("/v1/notices", { notice_id: "ntc_forward2", grant_change: { ...CHANGED, after: { ...SNAPSHOT, forward } } });
+    assert.equal(bad.statusCode, 400, what);
+  }
+});
+
+test("grant_change: one stored before the headers were part of it still reads", () => {
+  const stored = JSON.stringify({ ...CHANGED, before: { ...SNAPSHOT, upstream_host: "movies.example.com:7878" }, after: null, change: "removed" });
+  const g = storedGrantChange(stored);
+  assert.deepEqual(g.before!.forward, []);
+  assert.equal(g.after, null);
+  assert.deepEqual(storedGrantChange(JSON.stringify({ ...g, before: { ...g.before, forward: ["If-Match"] } })).before!.forward, ["If-Match"]);
+});
+
 test("grant_change: malformed changes are refused", async () => {
   const s = setup();
   s.phone("a");
@@ -342,6 +383,9 @@ test("the answer is bound to every field the card shows", async () => {
   for (const [i, edit] of ([(v) => { v.grant_change!.after!.upstream_host = "movies.example.com:7878"; },
     (v) => { v.grant_change!.after!.secret_ref = "op://Agents/Other/api key"; }, (v) => { v.grant_change!.before = null; },
     (v) => { v.grant_change!.after!.rules[0]!.longest = "once"; }, (v) => { v.grant_change!.after!.agents.push("other"); },
+    (v) => { v.grant_change!.after!.forward.push("If-Match"); },
+    // A header name must not be able to pass for an agent, or the other way about.
+    (v) => { v.grant_change!.after!.forward.push(v.grant_change!.after!.agents.pop()!); },
     (v) => { v.grant_change!.change = "added"; }] as ((v: Shown) => void)[]).entries()) {
     const copy = structuredClone(g);
     edit(copy);
