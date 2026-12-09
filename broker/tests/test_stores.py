@@ -99,6 +99,84 @@ def test_a_failed_read_is_not_kept_and_check_never_keeps():
     assert len(c.reads) == 2 and len(c.checks) == 1
 
 
+def test_what_check_found_is_remembered_so_refused_calls_do_not_each_read_the_store():
+    """300 calls that were all going to be denied made 300 reads of 1Password, which allows 1,000 a day."""
+    now, c = [0.0], Counting()
+    s = Secrets({"op": c}, clock=lambda: now[0])
+
+    async def many(agent="research"):
+        await asyncio.gather(*(s.check(agent, "op://a/b/c") for _ in range(300)))
+    run(many())
+    now[0] = 59.9
+    run(many())
+    assert c.checks == [("research", "op://a/b/c")]
+    run(many("assistant"))  # each agent's own account is asked
+    assert len(c.checks) == 2
+    now[0] = 60.0
+    run(many())
+    assert len(c.checks) == 3 and c.reads == []
+
+
+def test_a_key_that_cannot_be_read_is_asked_about_again_sooner():
+    now = [0.0]
+
+    class Down(Counting):
+        async def check(self, agent, ref):
+            await super().check(agent, ref)
+            raise SecretError("not_found", "1Password: no item named 'Movies'")
+    c = Down()
+    s = Secrets({"op": c}, clock=lambda: now[0])
+    for t in (0, 5, 14.9):
+        now[0] = t
+        assert "no item" in fails(s.check("research", "op://a/b/c"), "not_found")
+    assert len(c.checks) == 1
+    now[0] = 15.0
+    fails(s.check("research", "op://a/b/c"), "not_found")
+    assert len(c.checks) == 2
+    # A read that failed after approval is remembered the same way: the next call does not reach the phone.
+    r = Counting(SecretError("unreachable", "down"))
+    s = Secrets({"op": r}, clock=lambda: now[0])
+    fails(s.resolve("research", "op://a/b/c"), "unreachable")
+    fails(s.check("research", "op://a/b/c"), "unreachable")
+    assert r.checks == []
+    now[0] = 30.0
+    run(s.check("research", "op://a/b/c"))
+    assert len(r.checks) == 1
+
+
+def test_a_store_that_does_not_answer_is_given_up_on(monkeypatch):
+    monkeypatch.setattr(stores, "STORE_TIMEOUT", 0.1)
+
+    class Hung:
+        async def check(self, agent, ref):
+            await asyncio.sleep(30)
+
+        async def resolve(self, agent, ref):
+            await asyncio.sleep(30)
+    s = Secrets({"op": Hung()})
+    assert "in time" in fails(s.check("research", "op://a/b/c"), "unreachable")
+    assert "in time" in fails(s.resolve("research", "op://a/b/d"), "unreachable")
+
+
+def test_nothing_is_kept_past_its_time_and_a_reference_can_be_forgotten():
+    now, c = [0.0], Counting()
+    s = Secrets({"op": c}, clock=lambda: now[0])
+    for i in range(50):
+        run(s.resolve("research", f"op://a/b/{i}"))
+        run(s.check("research", f"op://a/c/{i}"))
+    assert len(s._kept) == 50 and len(s._checked) == 50 and len(s._locks) == 100
+    assert s.known("research", "op://a/b/1") and not s.known("assistant", "op://a/b/1") and not s.known("research", "op://a/c/1")
+    s.forget("op://a/b/1")
+    assert not s.known("research", "op://a/b/1") and s.known("research", "op://a/b/2")
+    now[0] = 59.9
+    assert s.known("research", "op://a/b/2")
+    now[0] = 60.0
+    assert not s.known("research", "op://a/b/2") and len(s._kept) == 49  # no longer believed, and gone at the next call
+    run(s.check("research", "op://x/y/z"))
+    assert s._kept == {} and list(s._checked) == [("research", "op://x/y/z")] and list(s._locks) == [("research", "op://x/y/z")]
+    assert KEY not in repr(vars(s))
+
+
 @pytest.mark.parametrize("value", ["", None, b"bytes", 5])
 def test_a_store_that_returns_no_text_is_an_error(value):
     fails(Secrets({"x": Counting(value)}).resolve("research", "x://a"), "no_field")
@@ -201,6 +279,23 @@ def test_1password_unreachable_never_repeats_what_the_sdk_said():
         raise OSError(f"bad token {token}")
     down = OnePasswordStore(Context(tokens={"research": KEY}), connect)
     fails(down.check("research", "op://Agents/Movies/api key"), "unreachable")
+
+
+def test_1password_first_calls_for_several_keys_sign_in_and_list_once():
+    seen = []
+    store, client = op_store(seen=seen)
+    real_list = client.vaults.list
+
+    async def slow_list():
+        await asyncio.sleep(0.01)
+        return await real_list()
+    client.vaults.list = slow_list
+
+    async def many():
+        return await asyncio.gather(*(store.resolve("research", "op://Agents/Movies/api key") for _ in range(10)),
+                                    *(store.check("research", "op://Agents/Movies/f1") for _ in range(10)))
+    run(many())
+    assert seen == ["tok-r"] and client.calls.count("vaults.list") == 1 and client.calls.count(("items.list", "v1")) == 1
 
 
 def test_1password_item_list_is_kept_five_minutes_but_a_miss_looks_again():
@@ -317,6 +412,114 @@ def test_vault_store_against_a_server_logs_in_reads_and_revokes(tmp_path):
         server.shutdown()
         server.server_close()
     assert "no answer" in fails(s.resolve("research", "vault://kv/apis/movies#key"), "unreachable")
+
+
+class Elsewhere(BaseHTTPRequestHandler):
+    """Redirects everything to another server, as a Vault behind a misconfigured or hostile front would."""
+    to, log = "", []
+
+    def _do(self):
+        Elsewhere.log.append(self.path)
+        self.send_response(302)
+        self.send_header("Location", Elsewhere.to + self.path)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_GET = do_POST = _do
+
+    def log_message(self, *a):
+        pass
+
+
+def test_vault_is_never_followed_to_another_address(tmp_path):
+    """The token went along with the redirect."""
+    (tmp_path / "role_id").write_text("r\n")
+    (tmp_path / "secret_id").write_text("s\n")
+    real, front = HTTPServer(("127.0.0.1", 0), FakeVault), HTTPServer(("127.0.0.1", 0), Elsewhere)
+    for server in (real, front):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    Elsewhere.to = f"http://127.0.0.1:{real.server_port}"
+    FakeVault.log.clear()
+    Elsewhere.log.clear()
+    try:
+        s = VaultStore(Context(env={"VAULT_ADDR": f"http://127.0.0.1:{front.server_port}", "CREDBROKER_VAULT_CREDS": str(tmp_path)}))
+        assert "HTTP 302" in fails(s.resolve("research", "vault://kv/apis/movies#key"), "unreachable")
+        assert FakeVault.log == [] and Elsewhere.log == ["/v1/auth/approle/login"]
+    finally:
+        for server in (real, front):
+            server.shutdown()
+            server.server_close()
+
+
+def test_vault_takes_no_proxy_from_the_environment(tmp_path, monkeypatch):
+    (tmp_path / "role_id").write_text("r\n")
+    (tmp_path / "secret_id").write_text("s\n")
+    server, trap = HTTPServer(("127.0.0.1", 0), FakeVault), HTTPServer(("127.0.0.1", 0), Elsewhere)
+    for one in (server, trap):
+        threading.Thread(target=one.serve_forever, daemon=True).start()
+    for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{trap.server_port}")
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "_opener", None)  # urllib reads the environment once, when it first opens anything
+    Elsewhere.log.clear()
+    try:
+        s = VaultStore(Context(env={"VAULT_ADDR": f"http://127.0.0.1:{server.server_port}", "CREDBROKER_VAULT_CREDS": str(tmp_path)}))
+        assert run(s.resolve("research", "vault://kv/apis/movies#key")) == KEY and Elsewhere.log == []
+    finally:
+        for one in (server, trap):
+            one.shutdown()
+            one.server_close()
+
+
+@pytest.mark.parametrize("addr,ok", [
+    ("https://vault.example.com", True), ("https://vault.example.com:8200/", True), ("http://127.0.0.1:8200", True),
+    ("http://192.168.0.71:8200", True), ("http://[::1]:8200", True), ("http://vault.lan:8200", True),
+    ("http://vault.example.com:8200", False), ("http://8.8.8.8:8200", False), ("file:///etc/credbroker/secrets.env", False),
+    ("ftp://vault.example.com", False), ("vault.example.com:8200", False), ("https://user:pw@vault.example.com", False),
+    ("https://vault.example.com/?x=1", False), ("https://", False), ("", False), ("http://nowhere.invalid", False),
+])
+def test_where_vault_may_be(addr, ok, tmp_path):
+    def resolve(host):
+        if host == "vault.lan":
+            return ["10.0.0.5"]
+        if host == "vault.example.com":
+            return ["203.0.113.5"]
+        raise OSError("no such host")
+    if ok:
+        assert vault.check_addr(addr, resolve) == addr.rstrip("/")
+    else:
+        with pytest.raises(vault.VaultError, match="VAULT_ADDR"):
+            vault.check_addr(addr, resolve)
+        if addr.startswith("file"):
+            (tmp_path / "role_id").write_text("r")
+            (tmp_path / "secret_id").write_text("s")
+            with pytest.raises(vault.VaultError, match="VAULT_ADDR"):
+                vault.read_kv(addr, "kv/data/x", tmp_path)
+
+
+def test_a_vault_that_answers_with_something_other_than_http_is_unreachable_not_a_crash(tmp_path):
+    import socket
+    (tmp_path / "role_id").write_text("r\n")
+    (tmp_path / "secret_id").write_text("s\n")
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def junk():
+        conn, _ = listener.accept()
+        conn.recv(65536)
+        conn.sendall(b"SSH-2.0-not-vault\r\n\r\n")
+        conn.close()
+    threading.Thread(target=junk, daemon=True).start()
+    with pytest.raises(vault.VaultError) as e:
+        vault.read_kv(f"http://127.0.0.1:{listener.getsockname()[1]}", "kv/data/x", tmp_path)
+    assert e.value.status is None
+
+    def raises(addr, path, creds):
+        import http.client
+        raise http.client.BadStatusLine("junk")
+    s = VaultStore(Context(env={"VAULT_ADDR": "https://vault.example.com", "CREDBROKER_VAULT_CREDS": str(tmp_path)}), read=raises)
+    fails(s.resolve("research", "vault://kv/apis/movies#key"), "unreachable")
 
 
 # --- stores are found by entry point ---

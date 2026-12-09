@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import bisect
+import collections
 import grp
 import html
 import html.entities
@@ -61,6 +62,7 @@ WRITE_TIMEOUT = 30  # for the agent to take the answer
 MAX_CONNECTIONS = 32
 MAX_PER_AGENT = 8
 MAX_FETCHES = 4  # calls to an API in flight for one agent
+MAX_PER_MINUTE = 120  # calls one agent may make that get as far as the key store
 WORKERS = 16
 _PEERCRED = struct.Struct("3i")  # pid, uid, gid
 
@@ -500,13 +502,15 @@ class Proxy:
     _pool: ThreadPoolExecutor | None = None
 
     def __init__(self, agents: dict[int, Agent], store: Store, secrets: Secrets,
-                 approve: Callable[[Call], Awaitable[str]] = deny, lookup=grants.lookup, fetch=fetch):
+                 approve: Callable[[Call], Awaitable[str]] = deny, lookup=grants.lookup, fetch=fetch, clock=time.monotonic):
         self.agents = agents
         self.store = store
         self.secrets = secrets
         self.approve = approve
         self._lookup = lookup
         self._fetch = fetch
+        self._clock = clock
+        self._recent: dict[str, collections.deque[float]] = {}  # when each agent's last calls were made
         self._open: dict[int, int] = {}  # connections, by unix user
         self._fetching: dict[str, asyncio.Semaphore] = {}
 
@@ -549,13 +553,24 @@ class Proxy:
         """One matched call for `agent`. Returns status, headers, body and the rule's name, or raises Refusal."""
         grant, rule, method, path, name = m.grant, m.rule, m.method, m.path, m.name
 
-        # A grant that cannot work must not put a prompt on the owner's phone.
-        if not self.secrets.known(agent.name, grant.secret):
-            try:
+        # Before the key store is asked anything: a count of this agent's calls in the last minute.
+        now = self._clock()
+        recent = self._recent.setdefault(agent.name, collections.deque())
+        while recent and now - recent[0] >= 60:
+            recent.popleft()
+        if len(recent) >= MAX_PER_MINUTE:
+            raise Refusal(429, "busy", "too many calls in a minute. Wait, then ask again")
+        recent.append(now)
+
+        # A grant that cannot work must not put a prompt on the owner's phone. (Secrets remembers the
+        # answer for a while: calls that are refused anyway must not each cost a read of the store.)
+        try:
+            if not self.secrets.known(agent.name, grant.secret):
                 await self.secrets.check(agent.name, grant.secret)
-            except SecretError as e:
-                log.error("%s: %s: the key cannot be read: %s", agent.name, grant.name, e)
-                raise Refusal(502, "store_unavailable", "the key for this API cannot be read right now") from None
+        except SecretError as e:
+            # The code only. The text is a store's, and a store from another package could put anything in it.
+            log.error("%s: %s: the key cannot be read: %s", agent.name, grant.name, e.code)
+            raise Refusal(502, "store_unavailable", "the key for this API cannot be read right now") from None
         decision = await self.approve(Call(agent.name, grant, rule, method, path, m.query, m.reason, m.content_type, body))
         if decision == "timeout":
             raise Refusal(504, "timeout", "nobody answered in time")
@@ -564,7 +579,7 @@ class Proxy:
         try:
             secret = await self.secrets.resolve(agent.name, grant.secret)
         except SecretError as e:
-            log.error("%s: %s: the key cannot be read: %s", agent.name, grant.name, e)
+            log.error("%s: %s: the key cannot be read: %s", agent.name, grant.name, e.code)
             raise Refusal(502, "store_unavailable", "the key for this API cannot be read right now") from None
         # A space at either end too: an API would trim it, and what it echoed would not be what was sent.
         if len(secret.encode()) < MIN_SECRET or not secret.isprintable() or not secret.isascii() or secret != secret.strip():
@@ -581,6 +596,7 @@ class Proxy:
             again = None
         if again is None or again.name != rule.name or grants.rule_hash(fresh, again) != grants.rule_hash(grant, rule):
             log.warning("%s: %s: the grant changed while the call waited: refused", agent.name, grant.name)
+            self.secrets.forget(grant.secret)  # removed or changed: its key is not kept for a grant that may be gone
             raise Refusal(403, "not_allowed", "this API's grant changed while the call was waiting. Ask again")
         grant, rule = fresh, again
 
