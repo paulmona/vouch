@@ -48,6 +48,63 @@ abstract final class SampleRequests {
       state: ApprovalRequestStateEnum.pending,
     );
   }
+
+  /// An agent asking to call an API, with the hour and always on offer
+  /// unless [allowed] says otherwise.
+  static ApprovalRequest apiCall({
+    DateTime? now,
+    List<ApprovalRequestAllowedDecisionsEnum> allowed = const [
+      ApprovalRequestAllowedDecisionsEnum.once,
+      ApprovalRequestAllowedDecisionsEnum.timed,
+      ApprovalRequestAllowedDecisionsEnum.always,
+      ApprovalRequestAllowedDecisionsEnum.deny,
+    ],
+    bool rawTruncated = false,
+    bool binary = false,
+    ApprovalRequestStateEnum state = ApprovalRequestStateEnum.pending,
+    ApprovalRequestDecidedByEnum? decidedBy,
+  }) {
+    final t = now ?? DateTime.now();
+    final expiresAt = t.add(const Duration(minutes: 4, seconds: 50));
+    return ApprovalRequest(
+      requestId: 'c1d2e3f4a5b6c7d8',
+      kind: ApprovalRequestKindEnum.apiCall,
+      agent: 'Scout',
+      site: 'movies.example.com',
+      apiCall: ApiCall(
+        title: 'Update movie 123',
+        apiName: 'movies',
+        apiDescription: 'Movie library',
+        ruleName: 'edit',
+        ruleMatches: ['PUT /api/v3/movie/*'],
+        method: ApiCallMethodEnum.PUT,
+        path: '/api/v3/movie/123',
+        query: 'moveFiles=false',
+        reason: 'The owner asked me to fix the year.',
+        bodyRows: [
+          ApiCallBodyRowsInner(label: 'title', value: 'Heat'),
+          ApiCallBodyRowsInner(label: 'year', value: '1995'),
+        ],
+        bodyRowsTruncated: rawTruncated,
+        raw: ApiCallRaw(
+          contentType: binary ? 'application/octet-stream' : 'application/json',
+          sizeBytes: rawTruncated ? 20000 : 31,
+          truncated: rawTruncated,
+          binary: binary,
+          text: binary ? null : '{"title":"Heat","year":1995}',
+        ),
+      ),
+      allowedDecisions: allowed,
+      timedSeconds: allowed.contains(ApprovalRequestAllowedDecisionsEnum.timed)
+          ? 3600
+          : null,
+      createdAt: expiresAt.subtract(const Duration(minutes: 5)),
+      expiresAt: expiresAt,
+      state: state,
+      decidedAt: state == ApprovalRequestStateEnum.pending ? null : t,
+      decidedBy: decidedBy,
+    );
+  }
 }
 
 /// A decider that waits a moment and returns a fixed outcome, or the natural

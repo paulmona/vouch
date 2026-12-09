@@ -8,6 +8,7 @@ import 'package:http/io_client.dart';
 
 import '../api/canonical.dart';
 import '../api/cloudflare_access.dart';
+import '../api/supports.dart';
 import '../api/vouch_api_client.dart';
 import '../keys/device_key.dart';
 import '../keys/keystore_signer.dart';
@@ -228,6 +229,7 @@ class PairingService {
       pushToken: hasToken ? token : null,
       name: deviceName,
       platform: io.Platform.isIOS ? Platform.ios : Platform.android,
+      supports: [...appSupports],
     );
 
     final PairResponse? r;

@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../api/supports.dart';
 import '../api/vouch_api_client.dart';
 import '../keys/device_key.dart';
 import '../keys/keystore_signer.dart';
@@ -60,7 +61,9 @@ class CheckInService {
       inner: _httpClient(),
     );
     try {
-      await api.devices.checkIn(CheckInRequest(heartbeatId: id));
+      await api.devices.checkIn(
+        CheckInRequest(heartbeatId: id, supports: [...appSupports]),
+      );
       if (id != null) await prefs.remove(pendingKey);
       // Without push, a day without contact is normal: nothing to re-arm.
       if (paired.pushEnabled) {

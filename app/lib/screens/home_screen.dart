@@ -250,7 +250,10 @@ class _PairedHome extends ConsumerWidget {
                     ListTile(
                       leading: Icon(Icons.lock_clock, color: scheme.primary),
                       title: Text(
-                        r.isSmsContact
+                        r.isApiCall
+                            ? '${r.shownAgent} · ${r.shownApiName}: '
+                                  '${r.shownEndpoint}'
+                            : r.isSmsContact
                             ? '${r.shownAgent} · text ${r.shownNumber}'
                             : '${r.shownAgent} · ${r.shownSite}',
                       ),

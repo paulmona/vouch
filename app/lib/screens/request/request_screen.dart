@@ -9,6 +9,7 @@ import '../../requests/request_kind.dart';
 import '../../sms/phone_format.dart';
 import '../../text/shown_text.dart';
 import '../../widgets/vouch_mark.dart';
+import 'api_call_details.dart';
 import 'countdown.dart';
 
 /// Called when the person taps a button. Runs the fingerprint prompt, signs
@@ -107,23 +108,22 @@ class _RequestScreenState extends State<RequestScreen> {
     final r = widget.request;
     return switch (r.state) {
       ApprovalRequestStateEnum.pending => const _Deciding(),
-      ApprovalRequestStateEnum.once || ApprovalRequestStateEnum.always =>
+      ApprovalRequestStateEnum.once ||
+      ApprovalRequestStateEnum.timed ||
+      ApprovalRequestStateEnum.always =>
         r.decidedBy == ApprovalRequestDecidedByEnum.thisDevice
             ? _Finished(
-                Approved(
-                  r.state == ApprovalRequestStateEnum.always
-                      ? Decision.always
-                      : Decision.once,
-                ),
+                Approved(switch (r.state) {
+                  ApprovalRequestStateEnum.always => Decision.always,
+                  ApprovalRequestStateEnum.timed => Decision.timed,
+                  _ => Decision.once,
+                }),
               )
             : const _Finished(AnsweredElsewhere()),
       ApprovalRequestStateEnum.deny =>
         r.decidedBy == ApprovalRequestDecidedByEnum.thisDevice
             ? const _Finished(Denied())
             : const _Finished(AnsweredElsewhere()),
-      // Only API calls end in `timed`, and this build does not list
-      // `api_call` in `supports`, so the server never sends it one.
-      ApprovalRequestStateEnum.timed => const _Finished(AnsweredElsewhere()),
       ApprovalRequestStateEnum.timeout => const _Finished(Expired()),
       ApprovalRequestStateEnum.cancelled => const _Finished(Withdrawn()),
     };
@@ -272,6 +272,10 @@ class _RequestBody extends StatelessWidget {
                   const SizedBox(height: 20),
                   _Detail(label: 'Login', value: title),
                 ],
+                if (request.isApiCall) ...[
+                  const SizedBox(height: 20),
+                  ApiCallDetails(request: request),
+                ],
                 if (request.smsContact case final c?
                     when request.isSmsContact) ...[
                   const SizedBox(height: 20),
@@ -309,11 +313,9 @@ class _RequestBody extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       _Target(request: request, height: height),
+                      if (request.isApiCall) ApiCallScope(request: request),
                       _ButtonBar(
-                        showAlways: request.canAlways,
-                        approveLabel: request.isSmsContact
-                            ? 'Approve'
-                            : 'Approve once',
+                        request: request,
                         submitting: submitting,
                         onDecide: onDecide,
                       ),
@@ -361,7 +363,17 @@ class _Headline extends StatelessWidget {
       maxLines: 2,
       overflow: TextOverflow.ellipsis,
     );
-    final rest = request.isSmsContact
+    final rest = request.isApiCall
+        ? Text.rich(
+            TextSpan(
+              children: [
+                TextSpan(text: 'would like approval to call ', style: base),
+                TextSpan(text: request.shownApiName, style: site),
+              ],
+            ),
+            style: base,
+          )
+        : request.isSmsContact
         ? Text.rich(
             TextSpan(
               children: [
@@ -421,7 +433,11 @@ class _Target extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              request.isSmsContact ? 'Text to' : 'Site',
+              request.isSmsContact
+                  ? 'Text to'
+                  : request.isApiCall
+                  ? 'Sent to'
+                  : 'Site',
               style: theme.textTheme.labelMedium?.copyWith(
                 color: scheme.onSurfaceVariant,
               ),
@@ -625,45 +641,37 @@ class _Detail extends StatelessWidget {
   }
 }
 
-/// Approve once (filled), Always allow (tonal), Deny (outlined, error tone).
-/// All full width and at least 56dp tall, stacked for the thumb.
+/// The approvals the request allows, in the server's order: the first
+/// filled, the rest tonal. Deny is separate, pinned below. All full width
+/// and at least 56dp tall, stacked for the thumb.
 class _ButtonBar extends StatelessWidget {
   const _ButtonBar({
-    required this.showAlways,
-    this.approveLabel = 'Approve once',
+    required this.request,
     required this.submitting,
     required this.onDecide,
   });
 
-  final bool showAlways;
-
-  /// "Approve" for an SMS contact: approving permits them until removed,
-  /// so "once" would mislead.
-  final String approveLabel;
+  final ApprovalRequest request;
   final Decision? submitting;
   final ValueChanged<Decision>? onDecide;
 
   @override
   Widget build(BuildContext context) {
     final enabled = onDecide != null;
-
-    Widget label(String text, Decision d) =>
-        _busyLabel(text, busy: submitting == d);
-
+    final approvals = request.offered.where((d) => d != Decision.deny);
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          FilledButton(
-            onPressed: enabled ? () => onDecide!(Decision.once) : null,
-            child: label(approveLabel, Decision.once),
-          ),
-          if (showAlways) ...[
-            const SizedBox(height: 12),
-            FilledButton.tonal(
-              onPressed: enabled ? () => onDecide!(Decision.always) : null,
-              child: label('Always allow', Decision.always),
+          for (final (i, d) in approvals.indexed) ...[
+            if (i > 0) const SizedBox(height: 12),
+            (i == 0 ? FilledButton.new : FilledButton.tonal)(
+              onPressed: enabled ? () => onDecide!(d) : null,
+              child: _busyLabel(
+                decisionLabel(request, d),
+                busy: submitting == d,
+              ),
             ),
           ],
         ],
@@ -771,6 +779,25 @@ class _OutcomeBody extends StatelessWidget {
       String title,
       String body,
     ) = switch (outcome) {
+      Approved(decision: Decision.timed) => (
+        Icons.check,
+        scheme.primaryContainer,
+        scheme.onPrimaryContainer,
+        'Allowed for ${request.timedLength}',
+        '$agent can make this call, and later calls to '
+            '${request.shownApiName} under the same rule, for '
+            '${request.timedLength} without asking.',
+      ),
+      Approved(decision: Decision.always) when request.isApiCall => (
+        Icons.check,
+        scheme.primaryContainer,
+        scheme.onPrimaryContainer,
+        'Always allowed',
+        '$agent can make this call, and later calls to '
+            '${request.shownApiName} under the same rule, without asking. '
+            'To stop this, end it under Approvals in force on the admin '
+            'page.',
+      ),
       Approved(decision: Decision.always) => (
         Icons.check,
         scheme.primaryContainer,
@@ -882,7 +909,10 @@ class _OutcomeBody extends StatelessWidget {
                   ),
                   textAlign: TextAlign.center,
                 ),
-                if (request.isSmsContact && outcome is! Failed) ...[
+                if (request.isApiCall && outcome is! Failed) ...[
+                  const SizedBox(height: 28),
+                  _Detail(label: 'Call', value: request.shownEndpoint),
+                ] else if (request.isSmsContact && outcome is! Failed) ...[
                   const SizedBox(height: 28),
                   _Detail(label: 'Number', value: formatPhone(site)),
                 ] else if (outcome is! Failed) ...[
@@ -926,6 +956,8 @@ class _OutcomeBody extends StatelessWidget {
 }
 
 /// Exposed for the debug preview and tests: the headline a request renders.
-String requestHeadline(ApprovalRequest r) => r.isSmsContact
+String requestHeadline(ApprovalRequest r) => r.isApiCall
+    ? '${r.shownAgent} would like approval to call ${r.shownApiName}'
+    : r.isSmsContact
     ? '${r.shownAgent} would like approval to text ${r.shownNumber}'
     : '${r.shownAgent} would like approval to sign in to ${r.shownSite}';
