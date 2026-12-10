@@ -58,8 +58,7 @@ What follows describes every setting:
   from Vault. The page lists names and never shows a value.
 - **How the key is sent**: the header the API expects, with `{secret}` where
   the key goes. Radarr takes `X-Api-Key: {secret}`. Many APIs take
-  `Authorization: Bearer {secret}`. Basic authentication is a choice of its
-  own.
+  `Authorization: Bearer {secret}`.
 - **Agents**: the unix user names of the agents that may use this grant.
 - **Rules**: what those agents may call. Each rule has a name you will see on
   your phone, a list of calls, and the most your phone may allow for it.

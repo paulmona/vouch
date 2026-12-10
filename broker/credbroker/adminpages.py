@@ -303,8 +303,10 @@ class Pages:
             bearer=Safe('<p class="note">In a way set under Advanced, which is kept.</p>') if basic and own_auth
             else radio("auth", "bearer", "Bearer token (Authorization: Bearer …)"),
             apikey=NOTHING if basic and own_auth else radio("auth", "api-key", "X-Api-Key header"),
-            basic=(kept("auth") if own_auth else NOTHING) if basic else radio("auth", "basic", "HTTP Basic authentication (a user name and a password, which is the key), with this user name:"),
-            username=kept("username") if basic else text("username", "User name for HTTP Basic authentication"),
+            # HTTP Basic authentication is not offered. A grant made in a file may use it: it is then shown, so that it is kept.
+            basic=(kept("auth") if own_auth else NOTHING) if basic else
+            radio("auth", "basic", "HTTP Basic authentication, with this user name:") if form.one("auth") == "basic" else NOTHING,
+            username=kept("username") if basic or form.one("auth") != "basic" else text("username", "User name"),
             custom=NOTHING if basic else radio("auth", "custom", "Another header:"),
             header=kept("header") if basic else text("header", "Header", "Like X-Token: {secret}. The key goes where {secret} is."),
             forward=kept("forward") if basic else

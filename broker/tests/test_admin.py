@@ -1380,7 +1380,14 @@ def test_the_form_shows_the_name_as_it_will_be_kept(site):
     assert 'id="description" name="description" value="Radarr (movies)" spellcheck="false" autocomplete="off">' in site.get("/grants/edit?name=movies").text
 
 
-def test_basic_authentication_is_named_for_what_it_is(site):
+def test_http_basic_authentication_is_not_offered_and_is_kept_where_a_grant_has_it(site):
     wide = site.get("/grants/new?mode=advanced").text
-    assert "HTTP Basic authentication (a user name and a password, which is the key), with this user name:" in wide
+    assert "HTTP Basic" not in wide and 'value="basic"' not in wide.replace('name="to_mode" value="basic"', "") and 'id="username"' not in wide
+    # A grant made in a file may use it. The form then shows it, so that saving the grant keeps it.
+    g = Grant(name="old", upstream="https://old.example.com", secret="op://V/I/f", agents=("research",), basic=True, username="svc",
+              rules=(Rule("read", ("GET /**", "HEAD /**"), "always"),))
+    site.store.save_api_grant(g, "test")
+    shown = site.get("/grants/edit?name=old").text
+    assert 'name="auth" value="basic" checked> HTTP Basic authentication, with this user name:' in shown and 'id="username" name="username" value="svc"' in shown
+    assert site.post("/grants/save", [(k, v) for k, v in fields(shown) if k != "csrf"]).status == 303 and site.store.api_grant("old") == g
     assert "kept as it is" not in site.get("/grants/new").text and "Basic shows the choices most grants need." in site.get("/grants/new").text
