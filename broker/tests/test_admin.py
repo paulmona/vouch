@@ -643,9 +643,8 @@ RULES = [("rule_name_0", "list"), ("rule_longest_0", "timed"), ("rule_match_0", 
 
 @pytest.mark.parametrize("change,expect", [
     ({"auth": "api-key"}, {"header": "X-Api-Key: {secret}"}),
-    ({"auth": "basic", "username": "svc"}, {"header": None, "basic": True, "username": "svc"}),
     ({"auth": "custom", "header": "X-Token: tok {secret}"}, {"header": "X-Token: tok {secret}"}),
-    ({"auth": "bearer", "header": "X-Ignored: {secret}", "username": "ignored"}, {}),
+    ({"auth": "bearer", "header": "X-Ignored: {secret}"}, {}),
     ({"rules": "readwrite"}, {"rules": (MOVIES.rules[0], Rule("write", ("POST /**", "PUT /**", "PATCH /**", "DELETE /**"), "once"))}),
     ({"rules": "custom", **dict(RULES)}, {"rules": (Rule("list", ("GET /api/v3/movie", "GET /api/v3/movie/*"), "timed"),
                                                    Rule("add", ("POST /api/v3/movie",), "once"))}),
@@ -670,7 +669,7 @@ def test_more_than_one_agent(site):
 
 
 GRANTS = [MOVIES,
-          Grant(name="a", upstream="http://10.0.0.5:8080/base", secret="vault://kv/a#k", agents=("research", "assistant"), basic=True, username="svc",
+          Grant(name="a", upstream="http://10.0.0.5:8080/base", secret="vault://kv/a#k", agents=("research", "assistant"), header="X-Token: tok {secret}",
                 allow_plain_http=True, forward=("X-One", "X-Two"), ca="/etc/ca.pem",
                 rules=(Rule("read", ("GET /**", "HEAD /**"), "always"), Rule("write", ("POST /**", "PUT /**", "PATCH /**", "DELETE /**"), "once"))),
           Grant(name="b-2", upstream="https://api.example.com", secret="op://V/I/f", agents=("other",), header="X-Api-Key: {secret}",
@@ -697,7 +696,7 @@ def test_a_saved_grant_is_shown_as_the_form_that_makes_it_again(site, g):
 
 
 @pytest.mark.parametrize("change,why", [
-    ({"name": "Movies"}, "name"), ({"name": ""}, "name"), ({"upstream": "http://radarr.example.com"}, "https"),
+    ({"name": "!!!"}, "name"), ({"name": ""}, "name"), ({"upstream": "http://radarr.example.com"}, "https"),
     ({"upstream": "https://user:pw@radarr.example.com"}, "user name or password"), ({"upstream": "https://radarr.example.com/?apikey=x"}, "query"),
     ({"secret": "sk-live-not-a-reference"}, "secret"), ({"secret": ""}, "secret"), ({"auth": ""}, "how the key is sent"),
     # A reference no store could ever read: the page took one of these (op:// with no field) and every call was then refused.
@@ -706,7 +705,7 @@ def test_a_saved_grant_is_shown_as_the_form_that_makes_it_again(site, g):
     ({"secret": "vault://hive/apis/radarr"}, "a Vault reference is vault://&lt;mount&gt;/&lt;path&gt;#&lt;field&gt;"),
     ({"secret": "bitwarden://vault/item"}, "no secret store is installed for bitwarden://"),
     ({"auth": "token"}, "how the key is sent"), ({"auth": "custom", "header": "X-Token"}, "header"),
-    ({"auth": "custom", "header": "Host: {secret}"}, "cannot carry the key"), ({"auth": "basic", "username": ""}, "username"),
+    ({"auth": "custom", "header": "Host: {secret}"}, "cannot carry the key"), ({"auth": "basic", "username": "svc"}, "how the key is sent"),
     ({"rules": ""}, "what the agents may call"), ({"rules": "custom"}, "rules"), ({"rules": "custom", "rule_name_0": "x"}, "match"),
     ({"rules": "custom", "rule_name_0": "x", "rule_match_0": "FETCH /a"}, "method"), ({"rules": "custom", "rule_match_0": "GET /a"}, "name"),
     ({"rules": "custom", "rule_name_0": "x", "rule_match_0": "GET /a", "rule_longest_0": "forever"}, "longest"),
@@ -1272,7 +1271,7 @@ def test_a_page_asks_for_the_stylesheet_by_an_address_that_changes_with_it(site,
 
 # --- basic and advanced ---
 
-ADVANCED = {**FORM, "ca": "/etc/ssl/films.pem", "auth": "custom", "header": "X-Token: {secret}", "username": "u", "forward": "X-Trace, X-Other",
+ADVANCED = {**FORM, "ca": "/etc/ssl/films.pem", "auth": "custom", "header": "X-Token: {secret}", "forward": "X-Trace, X-Other",
             "rules": "custom", "rule_name_0": "list <films>", "rule_longest_0": "timed", "rule_match_0": "GET /api/v3/movie\nGET /api/v3/movie/*",
             "rule_name_1": "add", "rule_longest_1": "once", "rule_match_1": "POST /api/v3/movie", "spec_url": "https://x.example/openapi.json"}
 
@@ -1355,3 +1354,32 @@ def test_the_mode_is_one_of_two(site):
     for odd in ("", "expert", "<script>"):
         text = site.post("/grants/form", {**FORM, "mode": odd, "to_mode": odd}).text
         assert 'name="mode" value="basic"' in text and "<script>" not in text
+
+
+# --- the name is tidied, not sent back ---
+
+@pytest.mark.parametrize("typed,kept", [("Radarr", "radarr"), ("  My Radarr!  ", "my-radarr"), ("Sonarr 4K (UHD)", "sonarr-4k-uhd"), ("api.v2", "api-v2"),
+                                        ("-_lead", "lead"), ("under_score-dash", "under_score-dash"), ("Ünïcode Café", "ncode-caf"),
+                                        ("x" * 80, "x" * 63), ("tab\there\nnow", "tab-here-now")])
+def test_a_grants_name_is_made_lower_case_and_plain_as_it_is_saved(site, typed, kept):
+    assert adminpages.tidy_name(typed) == kept
+    assert site.post("/grants/save", {**FORM, "name": typed}).status == 303
+    assert [g.name for g in site.store.api_grants()] == [kept]
+
+
+def test_the_form_shows_the_name_as_it_will_be_kept(site):
+    text = site.post("/grants/form", {**FORM, "name": "My Radarr"}).text
+    assert 'id="name" name="name" value="my-radarr"' in text and 'autocapitalize="none"' in text
+    assert "input#name { text-transform: lowercase; }" in admin.CSS
+    # Nothing usable is still refused, with the reason, and a saved grant's name is never touched.
+    a = site.post("/grants/save", {**FORM, "name": "!!!"})
+    assert a.status == 400 and "Not saved" in a.text and site.store.api_grants() == []
+    site.store.save_api_grant(MOVIES, "test")
+    assert site.post("/grants/save", {**FORM, "was": "movies", "name": "Movies"}).status == 400  # not quietly taken for movies
+    assert 'id="description" name="description" value="Radarr (movies)" spellcheck="false" autocomplete="off">' in site.get("/grants/edit?name=movies").text
+
+
+def test_http_basic_authentication_is_not_offered(site):
+    wide = site.get("/grants/new?mode=advanced").text
+    assert "HTTP Basic" not in wide and 'value="basic"' not in wide.replace('name="to_mode" value="basic"', "") and 'id="username"' not in wide
+    assert "kept as it is" not in site.get("/grants/new").text and "Basic shows the choices most grants need." in site.get("/grants/new").text

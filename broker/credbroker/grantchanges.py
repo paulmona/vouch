@@ -51,7 +51,7 @@ class Held:
 
 
 def _auth(g: Grant) -> str:
-    words = f"Basic sign-in as {g.username}" if g.basic else f"{g.header.partition(':')[0]} header"
+    words = f"{g.header.partition(':')[0]} header"
     return words if len(words) <= 100 else words[:99] + "…"
 
 

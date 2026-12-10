@@ -749,16 +749,6 @@ def test_the_key_is_removed_however_the_api_encodes_it(tmp_path, label, encoded)
                 assert not any(KEY[i:i + 12].encode() in plain for i in range(len(KEY) - 12))
 
 
-def test_basic_auth_is_sent_and_its_echo_removed(tmp_path):
-    api = Api(echo_everywhere)
-    env = Env(tmp_path, api, toml=GRANT.replace('header = "X-Api-Key: {secret}"', 'basic = true\nusername = "svc"'))
-    result = env.get(extra=b"Authorization: Basic bWluZTptaW5l\r\n")
-    token = base64.b64encode(f"svc:{KEY}".encode())
-    assert b"Authorization: Basic " + token + b"\r\n" in api.requests[0] and api.requests[0].lower().count(b"authorization:") == 1
-    out = anywhere(*result)
-    assert token not in out and token[:-4] not in out and KEY.encode() not in out and result[1]["x-echo"] == [GONE]
-
-
 def test_a_bearer_header_echoed_whole_or_in_base64(tmp_path):
     def answer(req):
         line = next(l for l in req.split(b"\r\n") if l.lower().startswith(b"authorization:"))
