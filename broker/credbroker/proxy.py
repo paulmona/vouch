@@ -629,11 +629,8 @@ class Proxy:
             raise Refusal(403, "not_allowed", "this API's grant changed while the call was waiting. Ask again")
         grant, rule = fresh, again
 
-        if grant.basic:
-            auth = ("Authorization", "Basic " + base64.b64encode(f"{grant.username}:{secret}".encode()).decode())
-        else:
-            head, _, text = grant.header.partition(":")
-            auth = (head, text.strip().replace("{secret}", secret))
+        head, _, text = grant.header.partition(":")
+        auth = (head, text.strip().replace("{secret}", secret))
         u = urlsplit(grant.upstream)
         # Names the agent listed under Connection, in any Connection header, are its own hop-by-hop headers.
         listed = {t.strip().lower() for k, v in headers if k.lower() == "connection" for t in v.split(",")}

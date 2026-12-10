@@ -179,7 +179,7 @@ def test_match_lines_are_stored_with_the_method_in_capitals(movies):
 # --- checking a grant ---
 
 def test_a_good_grant(movies):
-    assert movies.name == "movies" and movies.agents == ("research",) and not movies.basic
+    assert movies.name == "movies" and movies.agents == ("research",)
     assert [(r.name, r.longest) for r in movies.rules] == [("read", "always"), ("change movies", "timed")]
 
 
@@ -272,15 +272,12 @@ def test_forward_names_the_extra_headers_an_agent_may_send():
     assert check("x", table(header="X-Api-Key: {secret}", forward=["X-Other"]), no_dns)
 
 
-def test_basic_needs_a_username_and_replaces_header():
-    g = check("x", table(header=..., basic=True, username="svc"), no_dns)
-    assert g.basic and g.username == "svc" and g.header is None
-    bad("username", header=..., basic=True)
-    bad("username", header=..., basic=True, username="a:b")
-    bad("not both", basic=True, username="svc")
-    bad("username goes with basic", username="svc")
+def test_a_grant_says_the_header_its_key_is_sent_in():
     bad("how the key is sent", header=...)
-    bad("basic must be", header=..., basic="true", username="svc")
+    # HTTP Basic authentication was a way of its own once. Its two fields are now as unknown as any other.
+    bad("basic", header=..., basic=True, username="svc")
+    bad("basic", basic=True)
+    bad("username", username="svc")
 
 
 @pytest.mark.parametrize("over,says", [
@@ -336,7 +333,6 @@ def test_the_hash_follows_what_an_approval_would_allow(movies):
     # Where the key goes, how that is checked, the header it rides in and what the agent may send beside it.
     assert edited("X-Api-Key: {secret}", "X-Other-Key: {secret}") != h
     assert edited("X-Api-Key: {secret}", "X-Api-Key: Token {secret}") != h
-    assert edited('header      = "X-Api-Key: {secret}"', 'basic = true\nusername = "svc"') != h
     assert edited("secret ", 'ca = "/etc/credbroker/ca.pem"\nsecret ') != h
     assert edited("secret ", 'forward = ["X-Request-Id"]\nsecret ') != h
     plain = TOML.replace("https://movies.example.com:7878", "http://127.0.0.1:7878").replace("secret ", "allow_plain_http = true\nsecret ")
@@ -362,8 +358,7 @@ description = "Quote \\" and \\\\ and café"
 upstream = "http://192.168.0.71:7878/base"
 ca = "/etc/credbroker/ca/a.pem"
 secret = "op://Agents/Movies/api key"
-basic = true
-username = "svc"
+header = "Authorization: Token {secret}"
 agents = ["research", "assistant"]
 forward = ["X-Request-Id", "X-Trace"]
 allow_plain_http = true
