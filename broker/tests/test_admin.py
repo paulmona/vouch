@@ -799,7 +799,8 @@ def test_nothing_put_into_a_page_is_read_as_html(site):
     site.keys.entries = [Entry(HOSTILE, "op://" + HOSTILE), Entry(HOSTILE, "op://a/b/" + HOSTILE, True, HOSTILE)]
     pages = [site.get(p).text for p in ("/", "/grants/edit?name=x", "/approvals", "/log", "/history")]
     pages.append(site.post("/secrets", {**FORM, "description": HOSTILE, "at": "op://", "pick_as": HOSTILE}).text)
-    pages.append(site.post("/grants/form", {**FORM, "description": HOSTILE, "rule_match_0": "</textarea>" + HOSTILE, "picked": HOSTILE}).text)
+    pages.append(site.post("/grants/form", {**FORM, "description": HOSTILE, "rule_match_0": "</textarea>" + HOSTILE, "picked": HOSTILE,
+                                            "mode": "advanced"}).text)
     pages.append(site.post("/grants/save", {**FORM, "name": HOSTILE, "header": HOSTILE, "agent": HOSTILE}).text)
     pages.append(site.post("/grants/test", {**FORM, "upstream": HOSTILE}).text)
     for text in pages:
@@ -1267,3 +1268,90 @@ def test_a_page_asks_for_the_stylesheet_by_an_address_that_changes_with_it(site,
     assert a.status == 200 and a.text == admin.CSS and dict(a.headers)["Cache-Control"] == "max-age=3600"
     assert admin.STYLE.endswith(hashlib.sha256(admin.CSS.encode()).hexdigest()[:12])
     assert hashlib.sha256((admin.CSS + " ").encode()).hexdigest()[:12] not in admin.STYLE
+
+
+# --- basic and advanced ---
+
+ADVANCED = {**FORM, "ca": "/etc/ssl/films.pem", "auth": "custom", "header": "X-Token: {secret}", "username": "u", "forward": "X-Trace, X-Other",
+            "rules": "custom", "rule_name_0": "list <films>", "rule_longest_0": "timed", "rule_match_0": "GET /api/v3/movie\nGET /api/v3/movie/*",
+            "rule_name_1": "add", "rule_longest_1": "once", "rule_match_1": "POST /api/v3/movie", "spec_url": "https://x.example/openapi.json"}
+
+
+def fields(text):
+    """What a browser would send for the grant form as it stands: every named field with its value, ticked boxes only."""
+    start = text.index('action="/grants/save"')
+    form = text[start:text.index("</form>", start)]
+    out = []
+    for tag in re.findall(r"<input[^>]*>", form):
+        name, value = re.search(r'name="([^"]*)"', tag), re.search(r'value="([^"]*)"', tag)
+        if name and ("checkbox" not in tag and "radio" not in tag or " checked" in tag):
+            out.append((name.group(1), html.unescape(value.group(1)) if value else ""))
+    out += [(n, html.unescape(v)) for n, v in re.findall(r'<textarea[^>]*name="([^"]*)"[^>]*>([^<]*)</textarea>', form)]
+    out += [(n, html.unescape(re.search(r'<option value="([^"]*)" selected', body).group(1)))
+            for n, body in re.findall(r'<select[^>]*name="([^"]*)"[^>]*>(.*?)</select>', form) if " selected" in body]
+    return out
+
+
+def set_fields(text):
+    """The same, without the empty spare rule rows advanced adds and what is not the grant's."""
+    return {k: v for k, v in fields(text) if k not in ("csrf", "mode", "was", "pick_as") and not (k.startswith("rule_") and k[-1] in "23")}
+
+
+def test_a_new_grant_opens_in_basic_with_only_the_usual_choices(site):
+    text = site.get("/grants/new").text
+    assert 'name="mode" value="basic"' in text and 'name="to_mode" value="advanced">Advanced</button>' in text
+    for shown in ('id="name"', 'id="description"', 'id="upstream"', 'id="secret"', 'name="allow_plain_http"', 'name="auth" value="bearer" checked',
+                  'name="auth" value="api-key"', 'name="agent"', 'name="rules" value="read" checked', 'name="rules" value="write"',
+                  'name="rules" value="readwrite"', ">from 1Password<", ">Test connection<"):
+        assert shown in text, shown
+    for hidden in ('id="ca"', 'id="header"', 'id="username"', 'id="forward"', 'name="auth" value="basic"', 'name="auth" value="custom"',
+                   'name="rules" value="custom"', "<textarea", 'id="spec_url"', "More rule rows", "Look for it on the API"):
+        assert hidden not in text, hidden
+    wide = site.get("/grants/new?mode=advanced").text
+    assert 'name="mode" value="advanced"' in wide and all(h in wide for h in ('id="ca"', 'id="forward"', "<textarea", 'id="spec_url"', "More rule rows"))
+
+
+@pytest.mark.parametrize("rules,expect", [("read", [("read", ("GET /**", "HEAD /**"), "always")]),
+                                          ("write", [("write", ("POST /**", "PUT /**", "PATCH /**", "DELETE /**"), "once")]),
+                                          ("readwrite", [("read", ("GET /**", "HEAD /**"), "always"),
+                                                         ("write", ("POST /**", "PUT /**", "PATCH /**", "DELETE /**"), "once")])])
+def test_basic_saves_read_write_or_both(site, rules, expect):
+    assert site.post("/grants/save", {**FORM, "rules": rules, "mode": "basic"}).status == 303
+    assert [(r.name, r.match, r.longest) for r in site.store.api_grant("movies").rules] == expect
+    again = site.get("/grants/edit?name=movies").text  # and it opens in basic again, with that choice ticked
+    assert 'name="mode" value="basic"' in again and f'name="rules" value="{rules}" checked' in again
+
+
+def test_switching_between_basic_and_advanced_changes_nothing(site):
+    """Basic hides. It does not reset: what was set under advanced is carried, shown again, and saved as it was."""
+    wide = site.post("/grants/form", {**ADVANCED, "mode": "advanced"}).text
+    assert set_fields(wide) == ADVANCED
+    narrow = site.post("/grants/form", [*fields(wide), ("to_mode", "basic")]).text
+    assert 'name="mode" value="basic"' in narrow and "<textarea" not in narrow and 'id="ca"' not in narrow and 'id="header"' not in narrow
+    assert "In a way set under Advanced, which is kept." in narrow and 'name="auth" value="bearer"' not in narrow
+    assert "Keep this grant&#x27;s own rules (2), which are under Advanced" in narrow and 'name="rules" value="custom" checked' in narrow
+    assert "list &lt;films&gt;" in narrow and "<films>" not in narrow  # a hidden field is still only text
+    assert set_fields(narrow) == ADVANCED
+    back = site.post("/grants/form", [*fields(narrow), ("to_mode", "advanced")]).text
+    assert 'name="mode" value="advanced"' in back and set_fields(back) == ADVANCED
+    # Saved from basic, it is the grant that advanced described.
+    assert site.post("/grants/save", [(k, v) for k, v in fields(narrow) if k != "csrf"]).status == 303
+    g = site.store.api_grant("movies")
+    assert (g.ca, g.header, g.forward) == ("/etc/ssl/films.pem", "X-Token: {secret}", ("X-Trace", "X-Other"))
+    assert [(r.name, r.match, r.longest) for r in g.rules] == [("list <films>", ("GET /api/v3/movie", "GET /api/v3/movie/*"), "timed"),
+                                                              ("add", ("POST /api/v3/movie",), "once")]
+    assert 'name="mode" value="advanced"' in site.get("/grants/edit?name=movies").text  # it uses what basic hides, so it opens there
+
+
+def test_basic_replaces_a_grants_own_rules_only_when_the_owner_picks_another(site):
+    narrow = site.post("/grants/form", {**ADVANCED, "auth": "bearer", "ca": "", "mode": "basic"}).text
+    kept = [(k, v) for k, v in fields(narrow) if k != "csrf"]
+    assert ("rules", "custom") in kept and 'name="auth" value="bearer" checked' in narrow
+    assert site.post("/grants/save", [(k, "read" if k == "rules" else v) for k, v in kept]).status == 303
+    assert [r.name for r in site.store.api_grant("movies").rules] == ["read"]
+
+
+def test_the_mode_is_one_of_two(site):
+    for odd in ("", "expert", "<script>"):
+        text = site.post("/grants/form", {**FORM, "mode": odd, "to_mode": odd}).text
+        assert 'name="mode" value="basic"' in text and "<script>" not in text
