@@ -697,7 +697,7 @@ def test_a_saved_grant_is_shown_as_the_form_that_makes_it_again(site, g):
 
 
 @pytest.mark.parametrize("change,why", [
-    ({"name": "Movies"}, "name"), ({"name": ""}, "name"), ({"upstream": "http://radarr.example.com"}, "https"),
+    ({"name": "!!!"}, "name"), ({"name": ""}, "name"), ({"upstream": "http://radarr.example.com"}, "https"),
     ({"upstream": "https://user:pw@radarr.example.com"}, "user name or password"), ({"upstream": "https://radarr.example.com/?apikey=x"}, "query"),
     ({"secret": "sk-live-not-a-reference"}, "secret"), ({"secret": ""}, "secret"), ({"auth": ""}, "how the key is sent"),
     # A reference no store could ever read: the page took one of these (op:// with no field) and every call was then refused.
@@ -1355,3 +1355,32 @@ def test_the_mode_is_one_of_two(site):
     for odd in ("", "expert", "<script>"):
         text = site.post("/grants/form", {**FORM, "mode": odd, "to_mode": odd}).text
         assert 'name="mode" value="basic"' in text and "<script>" not in text
+
+
+# --- the name is tidied, not sent back ---
+
+@pytest.mark.parametrize("typed,kept", [("Radarr", "radarr"), ("  My Radarr!  ", "my-radarr"), ("Sonarr 4K (UHD)", "sonarr-4k-uhd"), ("api.v2", "api-v2"),
+                                        ("-_lead", "lead"), ("under_score-dash", "under_score-dash"), ("Ünïcode Café", "ncode-caf"),
+                                        ("x" * 80, "x" * 63), ("tab\there\nnow", "tab-here-now")])
+def test_a_grants_name_is_made_lower_case_and_plain_as_it_is_saved(site, typed, kept):
+    assert adminpages.tidy_name(typed) == kept
+    assert site.post("/grants/save", {**FORM, "name": typed}).status == 303
+    assert [g.name for g in site.store.api_grants()] == [kept]
+
+
+def test_the_form_shows_the_name_as_it_will_be_kept(site):
+    text = site.post("/grants/form", {**FORM, "name": "My Radarr"}).text
+    assert 'id="name" name="name" value="my-radarr"' in text and 'autocapitalize="none"' in text
+    assert "input#name { text-transform: lowercase; }" in admin.CSS
+    # Nothing usable is still refused, with the reason, and a saved grant's name is never touched.
+    a = site.post("/grants/save", {**FORM, "name": "!!!"})
+    assert a.status == 400 and "Not saved" in a.text and site.store.api_grants() == []
+    site.store.save_api_grant(MOVIES, "test")
+    assert site.post("/grants/save", {**FORM, "was": "movies", "name": "Movies"}).status == 400  # not quietly taken for movies
+    assert 'id="description" name="description" value="Radarr (movies)" spellcheck="false" autocomplete="off">' in site.get("/grants/edit?name=movies").text
+
+
+def test_basic_authentication_is_named_for_what_it_is(site):
+    wide = site.get("/grants/new?mode=advanced").text
+    assert "HTTP Basic authentication (a user name and a password, which is the key), with this user name:" in wide
+    assert "kept as it is" not in site.get("/grants/new").text and "Basic shows the choices most grants need." in site.get("/grants/new").text

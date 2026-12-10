@@ -61,6 +61,13 @@ def _rule_fields(form: Form) -> list[tuple[str, str, list[str]]]:
     return out
 
 
+def tidy_name(typed: str) -> str:
+    """A grant's name as it will be kept, from what was typed: "My Radarr!" is my-radarr. The owner is
+    not sent back to fix capitals and spaces. An agent calls the grant by this name, so the form shows it."""
+    name = re.sub(r"[^a-z0-9_-]", "", re.sub(r"[\s.]+", "-", typed.strip().lower()))
+    return name.lstrip("-_")[:63]
+
+
 def grant_of(form: Form, resolve=net.lookup) -> Grant:
     """The grant a form describes, checked as any grant is. GrantError says what to fix."""
     d: dict = {"upstream": form.one("upstream").strip(), "secret": form.one("secret").strip(), "agents": form.all("agent")}
@@ -95,7 +102,7 @@ def grant_of(form: Form, resolve=net.lookup) -> Grant:
             raise GrantError("choose what the agents may call")
     if not d["agents"]:
         raise GrantError("tick at least one agent")
-    return grants.check(form.one("name").strip(), d, resolve)
+    return grants.check(form.one("name") if form.one("was") else tidy_name(form.one("name")), d, resolve)
 
 
 def form_of(g: Grant) -> Form:
@@ -220,10 +227,13 @@ class Pages:
         was = form.one("was")
         if was and self.a.store.api_grant(was) is None:
             was = ""
+        if not was:
+            form = Form([(k, tidy_name(v) if k == "name" else v) for k, v in form.pairs])
 
         def text(name: str, label: str, hint: str = "", fixed: bool = False) -> Safe:
             return page('<label for="{n}">{label}</label><input type="text" id="{n}" name="{n}" value="{v}"{fixed} spellcheck="false" '
-                        'autocomplete="off">{hint}', n=name, label=label, v=form.one(name), fixed=Safe(" readonly") if fixed else Safe(""),
+                        'autocomplete="off"{plainly}>{hint}', n=name, label=label, v=form.one(name), fixed=Safe(" readonly") if fixed else Safe(""),
+                        plainly=NOTHING if name == "description" else Safe(' autocapitalize="none" autocorrect="off"'),  # a phone would capitalise a name
                         hint=page('<div class="note">{h}</div>', h=hint) if hint else Safe(""))
 
         def radio(name: str, value: str, label: str) -> Safe:
@@ -258,7 +268,7 @@ class Pages:
             '<button class="{b}" formaction="/grants/form" name="to_mode" value="basic">Basic</button>'
             '<button class="{a}" formaction="/grants/form" name="to_mode" value="advanced">Advanced</button></p>'
             '<p class="note">{about}</p>', mode=mode, b="" if basic else "quiet", a="quiet" if basic else "",
-            about="Basic shows the choices most grants need. Anything set under Advanced is kept as it is." if basic
+            about="Basic shows the choices most grants need." if basic
             else "Advanced shows every setting: your own rules, rules from the API's description, other ways to send the key.")
         own_auth = form.one("auth") in ("basic", "custom")
         own_rules = form.one("rules") == "custom"
@@ -280,7 +290,7 @@ class Pages:
             title=f"Grant: {was}" if was else "Add a grant", csrf=req.session.csrf, was=was,
             error=page('<p class="error">{e}</p>', e=error) if error else Safe(""),
             note=page('<p class="ok">{n}</p>', n=note) if note else Safe(""), results=results,
-            name=text("name", "Name", "" if was else "What agents call it: lower-case letters, digits, - and _. It cannot be changed later.", bool(was)),
+            name=text("name", "Name", "" if was else "What agents call it, like radarr: lower-case letters, digits, - and _. It cannot be changed later.", bool(was)),
             description=text("description", "Description", "Shown on the phone, like “Radarr (movies)”."),
             upstream=text("upstream", "Address", "Like https://radarr.example.com or https://api.example.com/v1."),
             switch=switch,
@@ -293,8 +303,8 @@ class Pages:
             bearer=Safe('<p class="note">In a way set under Advanced, which is kept.</p>') if basic and own_auth
             else radio("auth", "bearer", "Bearer token (Authorization: Bearer …)"),
             apikey=NOTHING if basic and own_auth else radio("auth", "api-key", "X-Api-Key header"),
-            basic=(kept("auth") if own_auth else NOTHING) if basic else radio("auth", "basic", "Basic, with this user name:"),
-            username=kept("username") if basic else text("username", "User name for Basic"),
+            basic=(kept("auth") if own_auth else NOTHING) if basic else radio("auth", "basic", "HTTP Basic authentication (a user name and a password, which is the key), with this user name:"),
+            username=kept("username") if basic else text("username", "User name for HTTP Basic authentication"),
             custom=NOTHING if basic else radio("auth", "custom", "Another header:"),
             header=kept("header") if basic else text("header", "Header", "Like X-Token: {secret}. The key goes where {secret} is."),
             forward=kept("forward") if basic else

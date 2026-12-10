@@ -84,7 +84,7 @@ button.plain { background: none; color: #cfd3d8; padding: 0; }
 fieldset { border: 1px solid #e3e5e8; border-radius: 8px; background: #fff; margin: 16px 0; padding: 8px 24px 20px; }
 legend { font-weight: 700; padding: 0 8px; } fieldset label.pick { font-weight: 400; margin: 4px 0; }
 textarea, select { width: 100%; box-sizing: border-box; padding: 8px; font: 14px/1.4 ui-monospace, monospace; border: 1px solid #b9bec5; border-radius: 4px; }
-select { width: auto; font: inherit; } .rule { border-top: 1px solid #e3e5e8; margin-top: 12px; }
+input#name { text-transform: lowercase; } select { width: auto; font: inherit; } .rule { border-top: 1px solid #e3e5e8; margin-top: 12px; }
 button.quiet { background: #fff; color: #1f5fd1; border: 1px solid #1f5fd1; } button.danger { background: #b3261e; }
 button.link { background: none; color: #1f5fd1; padding: 0; text-align: left; }
 ul.spec li { border-top: 1px solid #e3e5e8; padding: 8px 0; } ul.spec label { display: inline; margin: 0 12px 0 8px; font-weight: normal; }
