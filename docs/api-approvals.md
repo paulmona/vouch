@@ -41,7 +41,12 @@ Open `http://127.0.0.1:8377` and sign in.
 
 ## 3. Add the grant
 
-Choose **Add a grant** and fill it in:
+Choose **Add a grant** and fill it in. The form opens in **Basic**, which
+shows the choices most grants need: the address, the key, the agents, and
+whether they may read, write or both. **Advanced** shows the rest: your own
+rules, rules from the API's description, a certificate file, other ways to
+send the key. Switching hides or shows settings and changes none of them.
+What follows describes every setting:
 
 - **Name**: what agents call the API, here `radarr`. Lower-case letters,
   digits, `-` and `_`. It cannot be changed later.

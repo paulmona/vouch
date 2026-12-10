@@ -38,7 +38,7 @@ SPARE_RULES = 2
 NOTHING = Safe("")
 # What the grant form sends, and so what the picker carries through and hands back untouched.
 FIELDS = ("was", "name", "description", "upstream", "ca", "allow_plain_http", "auth", "header", "username", "secret", "agent",
-          "forward", "rules", "pick_as", "spec", "spec_url", "spec_by", "spec_pick")
+          "forward", "rules", "pick_as", "mode", "spec", "spec_url", "spec_by", "spec_pick")
 MAX_SPECS = 8  # API descriptions held in memory, for the forms that are open
 
 
@@ -85,6 +85,8 @@ def grant_of(form: Form, resolve=net.lookup) -> Grant:
     match form.one("rules"):
         case "read":
             d["rules"] = [READ]
+        case "write":
+            d["rules"] = [WRITE]
         case "readwrite":
             d["rules"] = [READ, WRITE]
         case "custom":
@@ -100,7 +102,8 @@ def form_of(g: Grant) -> Form:
     """The form that shows a saved grant, with the presets ticked where the grant is exactly one."""
     d = g.as_dict()
     auth = "basic" if g.basic else {BEARER: "bearer", API_KEY: "api-key"}.get(g.header, "custom")
-    preset = "read" if d["rules"] == [READ] else "readwrite" if d["rules"] == [READ, WRITE] else "custom"
+    preset = {(0,): "read", (1,): "write", (0, 1): "readwrite"}.get(tuple(i for r in d["rules"] for i, p in enumerate((READ, WRITE)) if r == p)
+                                                                    if all(r in (READ, WRITE) for r in d["rules"]) else None, "custom")
     pairs = [("was", g.name), ("name", g.name), ("description", g.description or ""), ("upstream", g.upstream), ("ca", g.ca or ""),
              ("auth", auth), ("header", g.header or ""), ("username", g.username or ""), ("secret", g.secret),
              ("forward", ", ".join(g.forward)), ("rules", preset), *[("agent", a) for a in g.agents]]
@@ -109,6 +112,16 @@ def form_of(g: Grant) -> Form:
     for i, r in enumerate(g.rules):
         pairs += [(f"rule_name_{i}", r.name), (f"rule_longest_{i}", r.longest), (f"rule_match_{i}", "\n".join(r.match))]
     return Form(pairs)
+
+
+def mode_of(form: Form) -> str:
+    """Basic shows the few choices most grants need. It hides the rest and changes none of it: what is
+    hidden is carried through and saved as it was. A grant that uses something hidden opens in advanced."""
+    if form.one("mode") in ("basic", "advanced"):
+        return form.one("mode")
+    beyond = (form.one("rules") == "custom" or form.one("auth") in ("basic", "custom") or form.one("ca").strip()
+              or form.one("forward").strip() or form.one("spec") or form.one("spec_url").strip())
+    return "advanced" if beyond else "basic"
 
 
 def carried(form: Form, without: tuple[str, ...] = ()) -> Safe:
@@ -186,19 +199,21 @@ class Pages:
         return Answer(200, self.a.frame("Grants", body, req.session), headers=(("Refresh", "5; url=/"),) if changes.waiting else ())
 
     async def new(self, req: Request) -> Answer:
-        return self._form(req, Form([("auth", "bearer"), ("rules", "read")]))
+        return self._form(req, Form([("auth", "bearer"), ("rules", "read"), ("mode", req.form.one("mode"))]))
 
     async def edit(self, req: Request) -> Answer:
         g = self.a.store.api_grant(req.form.one("name"))
         if g is None:
             return plain(404, "No grant of that name.")
-        return self._form(req, form_of(g), note="Saved." if req.form.one("done") == "saved" else "")
+        return self._form(req, form_of(g).but(mode=req.form.one("mode")), note="Saved." if req.form.one("done") == "saved" else "")
 
     async def again(self, req: Request) -> Answer:
         """The form as it was sent, shown again: back from the picker, or asking for more rule rows."""
         form = req.form
         if form.one("picked"):
             form = form.but(secret=form.one("picked"))
+        if form.one("to_mode"):
+            form = Form([(k, v) for k, v in form.pairs if k not in ("mode", "to_mode")] + [("mode", form.one("to_mode"))])
         return self._form(req, form)
 
     def _form(self, req: Request, form: Form, error: str = "", note: str = "", results: Safe = NOTHING, status: int = 200) -> Answer:
@@ -230,9 +245,26 @@ class Pages:
             for i, (name, longest, match) in enumerate([*filled, *[("", "once", [])] * SPARE_RULES]))
         pick_as = rows(page('<option value="{a}"{on}>{a}</option>', a=a, on=Safe(" selected") if a == form.one("pick_as") else Safe(""))
                        for a in names)
+        mode = mode_of(form)
+        basic = mode == "basic"
+
+        def kept(*names: str) -> Safe:
+            """Fields that basic does not show, carried as they are."""
+            return rows(page('<input type="hidden" name="{k}" value="{v}">', k=k, v=v) for k, v in form.pairs
+                        if k in names or ("rule_" in names and k.startswith("rule_")))
+
+        switch = page(
+            '<input type="hidden" name="mode" value="{mode}"><p class="actions">'
+            '<button class="{b}" formaction="/grants/form" name="to_mode" value="basic">Basic</button>'
+            '<button class="{a}" formaction="/grants/form" name="to_mode" value="advanced">Advanced</button></p>'
+            '<p class="note">{about}</p>', mode=mode, b="" if basic else "quiet", a="quiet" if basic else "",
+            about="Basic shows the choices most grants need. Anything set under Advanced is kept as it is." if basic
+            else "Advanced shows every setting: your own rules, rules from the API's description, other ways to send the key.")
+        own_auth = form.one("auth") in ("basic", "custom")
+        own_rules = form.one("rules") == "custom"
         body = page(
             '<h1>{title}</h1>{error}{note}{results}<form method="post" action="/grants/save">'
-            '<input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="was" value="{was}">'
+            '<input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="was" value="{was}">{switch}'
             "<fieldset><legend>The API</legend>{name}{description}{upstream}{ca}"
             '<label class="pick"><input type="checkbox" name="allow_plain_http" value="1"{plain}> Allow plain http:// '
             "(private addresses only; the key then crosses the network unencrypted)</label></fieldset>"
@@ -242,10 +274,7 @@ class Pages:
             '<button class="quiet" formaction="/secrets" name="at" value="vault://">from Vault</button></p>'
             "<p><strong>How it is sent</strong></p>{bearer}{apikey}{basic}{username}{custom}{header}</fieldset>"
             "<fieldset><legend>Who may use it</legend>{agents}{forward}</fieldset>"
-            "<fieldset><legend>What they may call</legend>{read}{readwrite}{customrules}{spec}"
-            '<p class="note">For your own rules, each line is a method and a path, like <code>GET /api/v3/movie/*</code>. '
-            "<code>*</code> is one part of the path and <code>**</code> any number of parts.</p>{rules}"
-            '<p><button class="quiet" formaction="/grants/form">More rule rows</button></p></fieldset>'
+            "<fieldset><legend>What they may call</legend>{read}{write}{readwrite}{customrules}{spec}{rules}</fieldset>"
             '<p class="actions"><button>Save</button><button class="quiet" formaction="/grants/test">Test connection</button>'
             '<a href="/"><button type="button" class="quiet">Cancel</button></a></p></form>{remove}',
             title=f"Grant: {was}" if was else "Add a grant", csrf=req.session.csrf, was=was,
@@ -254,17 +283,35 @@ class Pages:
             name=text("name", "Name", "" if was else "What agents call it: lower-case letters, digits, - and _. It cannot be changed later.", bool(was)),
             description=text("description", "Description", "Shown on the phone, like “Radarr (movies)”."),
             upstream=text("upstream", "Address", "Like https://radarr.example.com or https://api.example.com/v1."),
-            ca=text("ca", "Certificate file (optional)", "The full path of a CA file on the broker's machine, for an API with a private certificate."),
+            switch=switch,
+            ca=kept("ca") if basic else
+            text("ca", "Certificate file (optional)", "The full path of a CA file on the broker's machine, for an API with a private certificate."),
             plain=Safe(" checked") if form.one("allow_plain_http") else Safe(""),
             secret=text("secret", "Where the key is kept", "A reference, never the key itself: op://vault/item/field or vault://mount/path#field."),
-            pick_as=pick_as, bearer=radio("auth", "bearer", "Bearer token (Authorization: Bearer …)"),
-            apikey=radio("auth", "api-key", "X-Api-Key header"), basic=radio("auth", "basic", "Basic, with this user name:"),
-            username=text("username", "User name for Basic"), custom=radio("auth", "custom", "Another header:"),
-            header=text("header", "Header", "Like X-Token: {secret}. The key goes where {secret} is."), agents=agents,
-            forward=text("forward", "Extra headers an agent may send (optional)", "Names, with commas between them."),
-            spec=self._spec_part(form), read=radio("rules", "read", "Read only (GET and HEAD of anything; the phone may allow up to always)"),
-            readwrite=radio("rules", "readwrite", "Read and write (as above, and POST, PUT, PATCH and DELETE, each asked about)"),
-            customrules=radio("rules", "custom", "My own rules, below"), rules=rules,
+            pick_as=pick_as, agents=agents,
+            # Basic: the two usual ways to send a key. Another way, set under advanced, is said and kept.
+            bearer=Safe('<p class="note">In a way set under Advanced, which is kept.</p>') if basic and own_auth
+            else radio("auth", "bearer", "Bearer token (Authorization: Bearer …)"),
+            apikey=NOTHING if basic and own_auth else radio("auth", "api-key", "X-Api-Key header"),
+            basic=(kept("auth") if own_auth else NOTHING) if basic else radio("auth", "basic", "Basic, with this user name:"),
+            username=kept("username") if basic else text("username", "User name for Basic"),
+            custom=NOTHING if basic else radio("auth", "custom", "Another header:"),
+            header=kept("header") if basic else text("header", "Header", "Like X-Token: {secret}. The key goes where {secret} is."),
+            forward=kept("forward") if basic else
+            text("forward", "Extra headers an agent may send (optional)", "Names, with commas between them."),
+            read=radio("rules", "read", "Read: look things up. Your phone can allow it once, for an hour or always" if basic
+                       else "Read only (GET and HEAD of anything; the phone may allow up to always)"),
+            write=radio("rules", "write", "Write: add, change and delete. Your phone is asked each time" if basic
+                        else "Write only (POST, PUT, PATCH and DELETE of anything, each asked about)"),
+            readwrite=radio("rules", "readwrite", "Read and write: both" if basic
+                            else "Read and write (GET and HEAD as above, and POST, PUT, PATCH and DELETE, each asked about)"),
+            customrules=(radio("rules", "custom", f"Keep this grant's own rules ({len(filled)}), which are under Advanced")
+                         if own_rules else NOTHING) if basic else radio("rules", "custom", "My own rules, below"),
+            spec=kept("spec", "spec_url", "spec_by", "spec_pick") if basic else self._spec_part(form),
+            rules=kept("rule_") if basic else page(
+                '<p class="note">For your own rules, each line is a method and a path, like <code>GET /api/v3/movie/*</code>. '
+                "<code>*</code> is one part of the path and <code>**</code> any number of parts.</p>{rules}"
+                '<p><button class="quiet" formaction="/grants/form">More rule rows</button></p>', rules=rules),
             remove=page('<form method="post" action="/grants/remove"><fieldset><legend>Remove this grant</legend>'
                         '<input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="name" value="{was}">'
                         '<label class="pick"><input type="checkbox" name="sure" value="yes" required> Yes, remove {was}. '
