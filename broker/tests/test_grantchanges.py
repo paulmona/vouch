@@ -53,8 +53,8 @@ def test_a_grant_as_the_phone_shows_it():
         "auth": "Authorization header", "agents": ["research"], "forward": [],
         "rules": [{"name": "read", "matches": ["GET /**", "HEAD /**"], "longest": "always"}]}
     assert snapshot(None) is None
-    basic = Grant(name="b", upstream="https://x.example", secret="vault://kv/x#k", agents=("a", "b"), rules=MOVIES.rules, basic=True, username="svc")
-    assert snapshot(basic)["auth"] == "Basic sign-in as svc" and snapshot(basic)["description"] is None
+    bare = Grant(name="b", upstream="https://x.example", secret="vault://kv/x#k", agents=("a", "b"), rules=MOVIES.rules, header="X-Token: {secret}")
+    assert snapshot(bare)["auth"] == "X-Token header" and snapshot(bare)["description"] is None
     assert snapshot(Grant(**{**MOVIES.__dict__, "forward": ("If-Match", "X-Trace")}))["forward"] == ["If-Match", "X-Trace"]
     long = Grant(**{**MOVIES.__dict__, "header": "X-" + "a" * 200 + ": {secret}"})
     assert len(snapshot(long)["auth"]) == 100  # the most Vouch takes

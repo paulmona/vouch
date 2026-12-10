@@ -51,7 +51,7 @@ MIGRATIONS = [
       ca TEXT,
       secret TEXT NOT NULL,
       header TEXT,
-      username TEXT,
+      username TEXT,  -- unused: HTTP Basic authentication was removed. Kept so that a database needs no migration.
       allow_plain_http INTEGER NOT NULL DEFAULT 0 CHECK (allow_plain_http IN (0, 1)),
       agents TEXT NOT NULL,
       CHECK ((header IS NULL) != (username IS NULL))
@@ -293,7 +293,7 @@ class Store:
                      "allow_plain_http": bool(g["allow_plain_http"]),
                      "rules": [{"name": r["rule_name"], "match": json.loads(r["rule_match"]), "longest": r["rule_longest"]}
                                for r in group if r["rule_name"] is not None]}
-                d |= {"basic": True, "username": g["username"]} if g["username"] is not None else {"header": g["header"]}
+                d["header"] = g["header"]
                 # No lookup here: where a plain-http name points is checked when the call is made.
                 out.append(check(name, {k: v for k, v in d.items() if v is not None}, lambda host: ["127.0.0.1"]))
             except (GrantError, ValueError, TypeError) as e:
@@ -321,7 +321,7 @@ class Store:
             self._q("DELETE FROM grants WHERE name = ?", (g.name,))
             self._q("INSERT INTO grants (name, description, upstream, ca, secret, header, username, allow_plain_http, agents,"
                     " forward) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (g.name, g.description, g.upstream, g.ca, g.secret, g.header, g.username, int(g.allow_plain_http),
+                    (g.name, g.description, g.upstream, g.ca, g.secret, g.header, None, int(g.allow_plain_http),
                      json.dumps(list(g.agents)), json.dumps(list(g.forward))))
             for i, r in enumerate(g.rules):
                 self._q("INSERT INTO grant_rules (grant_name, position, name, match, longest) VALUES (?, ?, ?, ?, ?)",

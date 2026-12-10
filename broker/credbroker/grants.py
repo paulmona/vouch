@@ -82,9 +82,7 @@ class Grant:
     rules: tuple[Rule, ...]
     description: str | None = None
     ca: str | None = None
-    header: str | None = None  # "Name: text with {secret}"
-    basic: bool = False
-    username: str | None = None
+    header: str = ""  # "Name: text with {secret}"
     allow_plain_http: bool = False
     forward: tuple[str, ...] = ()  # header names an agent may send, beyond the few every grant allows
 
@@ -97,10 +95,7 @@ class Grant:
         if self.ca:
             d["ca"] = self.ca
         d["secret"] = self.secret
-        if self.basic:
-            d["basic"], d["username"] = True, self.username
-        else:
-            d["header"] = self.header
+        d["header"] = self.header
         d["agents"] = list(self.agents)
         if self.forward:
             d["forward"] = list(self.forward)
@@ -219,8 +214,9 @@ def rule_hash(grant: Grant, rule: Rule) -> str:
     phone may allow, where the call goes and how it is checked, which key it carries and in which
     header, and what else the agent may send. A standing or timed approval is stored with it and
     ends when it no longer matches."""
-    parts = ["vouch-rule-v2", grant.name, grant.upstream, grant.secret, grant.ca or "", grant.header or "",
-             grant.username or "", "plain" if grant.allow_plain_http else "", ",".join(sorted(h.lower() for h in grant.forward)),
+    parts = ["vouch-rule-v2", grant.name, grant.upstream, grant.secret, grant.ca or "", grant.header,
+             "",  # where a user name for HTTP Basic was, until that was removed: kept so that stored approvals still match
+             "plain" if grant.allow_plain_http else "", ",".join(sorted(h.lower() for h in grant.forward)),
              rule.name, rule.longest, *sorted(rule.match)]
     return hashlib.sha256("".join(f"{len(p.encode())}:{p}\n" for p in parts).encode()).hexdigest()
 
@@ -295,28 +291,17 @@ def untrusted_file(path: str, owners: set[int]) -> str | None:
         return f"it cannot be read ({type(e).__name__})"
 
 
-def _auth(d: dict) -> tuple[str | None, bool, str | None]:
-    header, basic, username = d.get("header"), d.get("basic", False), d.get("username")
-    if type(basic) is not bool:
-        raise GrantError("basic must be true or false")
-    if basic:
-        if header is not None:
-            raise GrantError("set header or basic, not both")
-        _line(username, "username", 100)
-        if ":" in username:
-            raise GrantError("username must not have a colon")
-        return None, True, username
-    if username is not None:
-        raise GrantError("username goes with basic = true")
+def _auth(d: dict) -> str:
+    header = d.get("header")
     if header is None:
-        raise GrantError('say how the key is sent: header = "Name: {secret}", or basic = true with a username')
+        raise GrantError('say how the key is sent: header = "Name: {secret}"')
     _line(header, "header", 300)
     m = HEADER.fullmatch(header)
     if not m or m.group(2).count("{secret}") != 1 or "{secret}" in m.group(1):
         raise GrantError('header must be "Name: text" with {secret} once in the text, like "Authorization: Bearer {secret}"')
     if reserved(m.group(1)):
         raise GrantError(f"header: {m.group(1)} cannot carry the key")
-    return header, False, None
+    return header
 
 
 def reserved(name: str) -> bool:
@@ -338,7 +323,7 @@ def _forward(value, header: str | None) -> tuple[str, ...]:
     return tuple(value)
 
 
-FIELDS = {"description", "upstream", "ca", "secret", "header", "basic", "username", "agents", "forward", "allow_plain_http",
+FIELDS = {"description", "upstream", "ca", "secret", "header", "agents", "forward", "allow_plain_http",
           "rules"}
 
 
@@ -366,7 +351,7 @@ def check(name: str, d: dict, resolve: Callable[[str], Iterable[str]] = lookup) 
         scheme_of(secret)
     except SecretError as e:
         raise GrantError(f"secret: {e}") from None
-    header, basic, username = _auth(d)
+    header = _auth(d)
     forward = _forward(d.get("forward"), header)
     agents = d["agents"]
     if (not isinstance(agents, list) or not agents or len(agents) > MAX_AGENTS or len(set(map(str, agents))) != len(agents)
@@ -398,7 +383,7 @@ def check(name: str, d: dict, resolve: Callable[[str], Iterable[str]] = lookup) 
             clean.append(f"{method} /{'/'.join(parts)}")
         out.append(Rule(rname, tuple(clean), longest))
     return Grant(name=name, upstream=upstream, secret=secret, agents=tuple(agents), rules=tuple(out), description=description,
-                 ca=ca, header=header, basic=basic, username=username, allow_plain_http=plain, forward=forward)
+                 ca=ca, header=header, allow_plain_http=plain, forward=forward)
 
 
 # --- TOML ---

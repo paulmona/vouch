@@ -37,7 +37,7 @@ LONGEST = {"once": "Each call is asked about", "timed": "Up to 1 hour", "always"
 SPARE_RULES = 2
 NOTHING = Safe("")
 # What the grant form sends, and so what the picker carries through and hands back untouched.
-FIELDS = ("was", "name", "description", "upstream", "ca", "allow_plain_http", "auth", "header", "username", "secret", "agent",
+FIELDS = ("was", "name", "description", "upstream", "ca", "allow_plain_http", "auth", "header", "secret", "agent",
           "forward", "rules", "pick_as", "mode", "spec", "spec_url", "spec_by", "spec_pick")
 MAX_SPECS = 8  # API descriptions held in memory, for the forms that are open
 
@@ -81,8 +81,6 @@ def grant_of(form: Form, resolve=net.lookup) -> Grant:
             d["header"] = BEARER
         case "api-key":
             d["header"] = API_KEY
-        case "basic":
-            d["basic"], d["username"] = True, form.one("username").strip()
         case "custom":
             d["header"] = form.one("header").strip()
         case _:
@@ -108,11 +106,11 @@ def grant_of(form: Form, resolve=net.lookup) -> Grant:
 def form_of(g: Grant) -> Form:
     """The form that shows a saved grant, with the presets ticked where the grant is exactly one."""
     d = g.as_dict()
-    auth = "basic" if g.basic else {BEARER: "bearer", API_KEY: "api-key"}.get(g.header, "custom")
+    auth = {BEARER: "bearer", API_KEY: "api-key"}.get(g.header, "custom")
     preset = {(0,): "read", (1,): "write", (0, 1): "readwrite"}.get(tuple(i for r in d["rules"] for i, p in enumerate((READ, WRITE)) if r == p)
                                                                     if all(r in (READ, WRITE) for r in d["rules"]) else None, "custom")
     pairs = [("was", g.name), ("name", g.name), ("description", g.description or ""), ("upstream", g.upstream), ("ca", g.ca or ""),
-             ("auth", auth), ("header", g.header or ""), ("username", g.username or ""), ("secret", g.secret),
+             ("auth", auth), ("header", g.header), ("secret", g.secret),
              ("forward", ", ".join(g.forward)), ("rules", preset), *[("agent", a) for a in g.agents]]
     if g.allow_plain_http:
         pairs.append(("allow_plain_http", "1"))
@@ -126,7 +124,7 @@ def mode_of(form: Form) -> str:
     hidden is carried through and saved as it was. A grant that uses something hidden opens in advanced."""
     if form.one("mode") in ("basic", "advanced"):
         return form.one("mode")
-    beyond = (form.one("rules") == "custom" or form.one("auth") in ("basic", "custom") or form.one("ca").strip()
+    beyond = (form.one("rules") == "custom" or form.one("auth") == "custom" or form.one("ca").strip()
               or form.one("forward").strip() or form.one("spec") or form.one("spec_url").strip())
     return "advanced" if beyond else "basic"
 
@@ -270,7 +268,7 @@ class Pages:
             '<p class="note">{about}</p>', mode=mode, b="" if basic else "quiet", a="quiet" if basic else "",
             about="Basic shows the choices most grants need." if basic
             else "Advanced shows every setting: your own rules, rules from the API's description, other ways to send the key.")
-        own_auth = form.one("auth") in ("basic", "custom")
+        own_auth = form.one("auth") == "custom"
         own_rules = form.one("rules") == "custom"
         body = page(
             '<h1>{title}</h1>{error}{note}{results}<form method="post" action="/grants/save">'
@@ -282,7 +280,7 @@ class Pages:
             '<p class="actions"><span>Pick it, as agent <select name="pick_as">{pick_as}</select></span>'
             '<button class="quiet" formaction="/secrets" name="at" value="op://">from 1Password</button>'
             '<button class="quiet" formaction="/secrets" name="at" value="vault://">from Vault</button></p>'
-            "<p><strong>How it is sent</strong></p>{bearer}{apikey}{basic}{username}{custom}{header}</fieldset>"
+            "<p><strong>How it is sent</strong></p>{bearer}{apikey}{custom}{header}</fieldset>"
             "<fieldset><legend>Who may use it</legend>{agents}{forward}</fieldset>"
             "<fieldset><legend>What they may call</legend>{read}{write}{readwrite}{customrules}{spec}{rules}</fieldset>"
             '<p class="actions"><button>Save</button><button class="quiet" formaction="/grants/test">Test connection</button>'
@@ -303,11 +301,7 @@ class Pages:
             bearer=Safe('<p class="note">In a way set under Advanced, which is kept.</p>') if basic and own_auth
             else radio("auth", "bearer", "Bearer token (Authorization: Bearer …)"),
             apikey=NOTHING if basic and own_auth else radio("auth", "api-key", "X-Api-Key header"),
-            # HTTP Basic authentication is not offered. A grant made in a file may use it: it is then shown, so that it is kept.
-            basic=(kept("auth") if own_auth else NOTHING) if basic else
-            radio("auth", "basic", "HTTP Basic authentication, with this user name:") if form.one("auth") == "basic" else NOTHING,
-            username=kept("username") if basic or form.one("auth") != "basic" else text("username", "User name"),
-            custom=NOTHING if basic else radio("auth", "custom", "Another header:"),
+            custom=(kept("auth") if own_auth else NOTHING) if basic else radio("auth", "custom", "Another header:"),
             header=kept("header") if basic else text("header", "Header", "Like X-Token: {secret}. The key goes where {secret} is."),
             forward=kept("forward") if basic else
             text("forward", "Extra headers an agent may send (optional)", "Names, with commas between them."),
