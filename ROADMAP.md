@@ -17,6 +17,14 @@ API calls rule by rule is precise, but it is a lot of work to set up and look
 after. It should be enough to say "this agent may do this kind of work, for
 this long", and to have one place to say it: your phone.
 
+Two more principles:
+
+- **Any system.** A new system, at home or in the cloud, is added by describing
+  it, not by changing Vouch's code.
+- **Requests you can understand.** Each one is a single plain action and its
+  impact, such as "Vouch is asking for approval to delete this entry", never a
+  long shell command.
+
 ## Planned, in this order
 
 1. **Agent permission prompts on your phone** (being investigated). When an
@@ -28,14 +36,15 @@ this long", and to have one place to say it: your phone.
    and write, so you can leave reading on and approve writing. Adding a role
    should be one short form, with no users or permissions to set up by hand.
 3. **Approving `sudo`.** When an agent wants to run a command as another user
-   or as root, your phone shows the command and you decide. No answer means no.
+   or as root, your phone says in plain words what will happen, and you decide.
+   A request that can't be explained simply is refused. No answer means no.
 4. **A risk board for each role.** The endpoints of an API are sorted for you
    from low to high risk. You drag the ones you disagree with and approve the
    result. Each level has one rule, such as "just run" or "always ask".
    Anything new counts as high risk until you move it.
 5. **Approving by voice** (being explored). For when you are driving or can't
    use the phone's screen: Vouch calls you, reads out who is asking and what
-   for, and takes your answer. How it proves the speaker is you is still open.
+   for, and takes your answer. High-risk requests would still need the app.
 
 ## API approvals
 
