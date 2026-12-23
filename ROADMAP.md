@@ -33,9 +33,9 @@ this long", and to have one place to say it: your phone.
    from low to high risk. You drag the ones you disagree with and approve the
    result. Each level has one rule, such as "just run" or "always ask".
    Anything new counts as high risk until you move it.
-5. **Approving while driving, with CarPlay** (being explored). Apple allows only
-   certain kinds of app in CarPlay, and we have not confirmed that Vouch
-   qualifies.
+5. **Approving by voice** (being explored). For when you are driving or can't
+   use the phone's screen: Vouch calls you, reads out who is asking and what
+   for, and takes your answer. How it proves the speaker is you is still open.
 
 ## API approvals
 
