@@ -35,16 +35,16 @@ Two more principles:
    that role. The agent never gets the key. Each role has two permissions, read
    and write, so you can leave reading on and approve writing. Adding a role
    should be one short form, with no users or permissions to set up by hand.
-3. **Approving `sudo`.** When an agent wants to run a command as another user
+3. **Approving by voice** (being explored). For when you are driving or can't
+   use the phone's screen: Vouch calls you, reads out who is asking and what
+   for, and takes your answer. High-risk requests would still need the app.
+4. **Approving `sudo`.** When an agent wants to run a command as another user
    or as root, your phone says in plain words what will happen, and you decide.
    A request that can't be explained simply is refused. No answer means no.
-4. **A risk board for each role.** The endpoints of an API are sorted for you
+5. **A risk board for each role.** The endpoints of an API are sorted for you
    from low to high risk. You drag the ones you disagree with and approve the
    result. Each level has one rule, such as "just run" or "always ask".
    Anything new counts as high risk until you move it.
-5. **Approving by voice** (being explored). For when you are driving or can't
-   use the phone's screen: Vouch calls you, reads out who is asking and what
-   for, and takes your answer. High-risk requests would still need the app.
 
 ## API approvals
 
