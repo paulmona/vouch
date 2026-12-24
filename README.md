@@ -109,6 +109,8 @@ Early. Vouch runs daily for its author's own agents, but expect rough edges in
 setup. Supported today: Debian and Ubuntu on amd64 for the broker and browser;
 the server also runs in Docker.
 
+What is planned next is in [ROADMAP.md](ROADMAP.md).
+
 ## Contributing and security
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately as
