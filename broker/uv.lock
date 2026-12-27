@@ -179,7 +179,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "mcp", specifier = ">=2.3" },
-    { name = "onepassword-sdk", specifier = ">=0.4.2,<0.5" },
+    { name = "onepassword-sdk", specifier = ">=0.5.0,<0.6" },
     { name = "paho-mqtt", specifier = ">=2.2.0" },
     { name = "tldextract", specifier = ">=5" },
     { name = "websockets", specifier = ">=13" },
@@ -380,23 +380,23 @@ wheels = [
 
 [[package]]
 name = "onepassword-sdk"
-version = "0.4.2"
+version = "0.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e4/e7/cb26b13a2ce863719d5d48993e8929fe28c450ce04044367cf45f5694d8f/onepassword_sdk-0.4.2.tar.gz", hash = "sha256:fbe98d7e16e16952d1e34d75f2674899cec91d3b26de975168a60b07dc5e6a84", size = 34545111, upload-time = "2026-10-22T20:40:27.478Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8c/71/55b441e391776ca2b9f13b6cfb7aa9bf3786ac5125a498b601efca41a2e5/onepassword_sdk-0.5.0.tar.gz", hash = "sha256:ab99aedc58fba422b4538859f9bffb19a0bb63901f615d7fa5be840860e4feb1", size = 48377647, upload-time = "2026-12-01T21:28:28.824Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a9/c0/dc3397325e36cea21f228ea77ca4aab370128e3e92c4402af604caa6eee8/onepassword_sdk-0.4.2-cp312-cp312-macosx_10_9_x86_64.whl", hash = "sha256:c8e148cae6b596acceed508efee269cba0de08477f9ee68511cf3f5122875454", size = 7310378, upload-time = "2026-10-22T20:39:17.019Z" },
-    { url = "https://files.pythonhosted.org/packages/87/89/a2981463402893e91128741e3246da2f06617a4158cb7e45016b789030d0/onepassword_sdk-0.4.2-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:58abf6196f5cf2ad97b38b0ad9c8dfc2fba27352046ad2e24fb0da1f77c252c9", size = 7030318, upload-time = "2026-10-22T20:39:21.38Z" },
-    { url = "https://files.pythonhosted.org/packages/83/bd/6986a504ae7bc8891b046f582d0ac27f58aaab10f1df472b5599ff13b755/onepassword_sdk-0.4.2-cp312-cp312-manylinux_2_32_aarch64.whl", hash = "sha256:d871b50d31e389e27e6ca8d62c8d8ddc24b9386af4dd520c76dd5f1b7616a5f6", size = 7094409, upload-time = "2026-10-22T20:39:25.363Z" },
-    { url = "https://files.pythonhosted.org/packages/40/ba/8f903d84f0b8d83f407b854e719ae3a8210e997fdc3cffd4f8df62cad804/onepassword_sdk-0.4.2-cp312-cp312-manylinux_2_32_x86_64.whl", hash = "sha256:d74c71d6f87f4c6ad1b0fa904ed7e4e8af5a8dc81ac25ad84054c69e0ab024b1", size = 7289752, upload-time = "2026-10-22T20:39:29.849Z" },
-    { url = "https://files.pythonhosted.org/packages/05/54/f24f2af58a31e16961fce30b2b40ac8532dd6daa44bd82db96f2606ed692/onepassword_sdk-0.4.2-cp312-cp312-win_amd64.whl", hash = "sha256:bf0d02d14acb046de24d54a1de84225ec8a2d4d12a998d4db656df93d9883e76", size = 6140434, upload-time = "2026-10-22T20:39:33.326Z" },
-    { url = "https://files.pythonhosted.org/packages/a7/1a/ac6809f75daf16d13bb31e257b03d9425375eabd1ddc67840727eaacda9f/onepassword_sdk-0.4.2-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:7fcdb8f99931d2e8a7dee7b9ffd37f5cceea6eabd7305a59488d56a46a21c11b", size = 7310376, upload-time = "2026-10-22T20:39:38.5Z" },
-    { url = "https://files.pythonhosted.org/packages/d5/f5/2cb84df8d0050a24f1e867ad0db32adb474e1d09a91e9ec69c260d1d410d/onepassword_sdk-0.4.2-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:7320c142d51d3fca9483a9392a85e07e5cbdb1cb21f42f9e0e7920bcf087b606", size = 7030318, upload-time = "2026-10-22T20:39:42.205Z" },
-    { url = "https://files.pythonhosted.org/packages/f9/7e/676ea710ccbab6c0cba610dc6091ebce67f70be4d50671e865e13b0f43d6/onepassword_sdk-0.4.2-cp313-cp313-manylinux_2_32_aarch64.whl", hash = "sha256:4ff73f3bdeb6633be57281078c3e9fe774e925f980a666ef42119689e0dd03b9", size = 7094409, upload-time = "2026-10-22T20:39:46.243Z" },
-    { url = "https://files.pythonhosted.org/packages/ee/ff/4e4876a66a87727b6cdfd591c6b136e966ac31ca6ee16bf5935261749f2f/onepassword_sdk-0.4.2-cp313-cp313-manylinux_2_32_x86_64.whl", hash = "sha256:35cbf6eeaa1c7c13a73c0c1400ecfb6e48a30f5ecc27de67df9432cbff3e6cc3", size = 7289753, upload-time = "2026-10-22T20:39:50.1Z" },
-    { url = "https://files.pythonhosted.org/packages/c0/81/70435e71bb826578b410914c7118db12b0d019c81c45ec0d47cbc880b067/onepassword_sdk-0.4.2-cp313-cp313-win_amd64.whl", hash = "sha256:12c66e46852bf158fa2146a9ef9cc6f3cd65d955bcc98ca6de6575e14e207e8e", size = 6140435, upload-time = "2026-10-22T20:39:53.674Z" },
+    { url = "https://files.pythonhosted.org/packages/8c/db/90dae65c83a88a22fc848b2504bd8db28792ce0190cfc55111cb9df92ff0/onepassword_sdk-0.5.0-cp312-cp312-macosx_10_9_x86_64.whl", hash = "sha256:030814c3be151a581d5e71494b4c3f37b6b1d204544bf055b35c5716f11e1d80", size = 10080267, upload-time = "2026-12-01T21:27:24.598Z" },
+    { url = "https://files.pythonhosted.org/packages/e5/50/311195828cd3a04dac7074e625755c6a9b24f9a3b166ff409cc81d256572/onepassword_sdk-0.5.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:131956913738961b35df0d85b2519af8693fe41d7159a2cae49cfa2ba453b76f", size = 9576992, upload-time = "2026-12-01T21:27:28.164Z" },
+    { url = "https://files.pythonhosted.org/packages/86/08/06e13070093a424e1a1cfbfa242f0802b890e27f6e56edc53049dfab296b/onepassword_sdk-0.5.0-cp312-cp312-manylinux_2_32_aarch64.whl", hash = "sha256:bf9b2ed1f501e2e6dd6222666701497a77b163a43be1b603ef1aa45cc56b9eca", size = 10078057, upload-time = "2026-12-01T21:27:31.942Z" },
+    { url = "https://files.pythonhosted.org/packages/67/f3/d8a47d213f61a5559c1153793ed33c2cd9028c0c86556a05dd9083a893b3/onepassword_sdk-0.5.0-cp312-cp312-manylinux_2_32_x86_64.whl", hash = "sha256:2162266f326191676c26a89f7cfa49d9e9648d1fec8ed22c8b2ea9816f93a322", size = 10300525, upload-time = "2026-12-01T21:27:35.633Z" },
+    { url = "https://files.pythonhosted.org/packages/a2/2a/992d716b1d355e33f164ef4d339af46461d0c786332e806131dd7c1adc50/onepassword_sdk-0.5.0-cp312-cp312-win_amd64.whl", hash = "sha256:1ef9c97184cae5f1b66587b9bd678a795be5652881c97bc90f7439588b1cad9f", size = 8708572, upload-time = "2026-12-01T21:27:39.176Z" },
+    { url = "https://files.pythonhosted.org/packages/8f/73/4b07f4a5a8f737cc3ae59c24763e244e307094080b4aae7f51adbade87dc/onepassword_sdk-0.5.0-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:11a202a6283e2af804c4ecebece45dfdd01fdb7ad0c55aa548bf92cb450679d9", size = 10080266, upload-time = "2026-12-01T21:27:42.625Z" },
+    { url = "https://files.pythonhosted.org/packages/26/2a/228541a7c18a540d13f16ce11fc1ed6e38799b5733caa3ac53b51fb77309/onepassword_sdk-0.5.0-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:0f83619792cce0c17bafa9b24fbb4d8c44fd5523b37035213e612cc8c59a42ba", size = 9576992, upload-time = "2026-12-01T21:27:46.24Z" },
+    { url = "https://files.pythonhosted.org/packages/e0/31/cd1d47ff702541c3b0ceda85e93b9725e6f68e6ecc94d9728d14a7d4db7f/onepassword_sdk-0.5.0-cp313-cp313-manylinux_2_32_aarch64.whl", hash = "sha256:80ba5116b8c43a211f8117a3929cc7ed64d9470231477daf268e659ae66414b0", size = 10078057, upload-time = "2026-12-01T21:27:49.866Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/29/d79f227105d3115fc2f26bdb410b057b0e34f4b0ba1784a722972ab243eb/onepassword_sdk-0.5.0-cp313-cp313-manylinux_2_32_x86_64.whl", hash = "sha256:c2a5659011b80b1ee7af77fc4f2bcd371faa5b09d30cd1aaa49ef2cb8be2157d", size = 10300524, upload-time = "2026-12-01T21:27:53.8Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/27/a6fa273e840cc4b0eadd8c6db82573459174c2ee76a0e9a0138702f02cab/onepassword_sdk-0.5.0-cp313-cp313-win_amd64.whl", hash = "sha256:e2e53bfb410e4695363bad27deabf40448363cee588f1e6a9f054336e88afcf8", size = 8708572, upload-time = "2026-12-01T21:27:57.525Z" },
 ]
 
 [[package]]
